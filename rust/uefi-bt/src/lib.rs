@@ -23,6 +23,7 @@ pub mod handoff;
 pub mod emergency;
 pub mod hid;
 pub mod keymap;
+pub mod layouts;
 pub mod link;
 pub mod logbuf;
 pub mod pipe;

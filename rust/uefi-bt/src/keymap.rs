@@ -150,29 +150,65 @@ impl Key {
     }
 }
 
+/// A keyboard layout: what each of the [`LAYOUT_KEYS`] types (the others
+/// are the same on all of them). Generated from xkeyboard-config:
+/// `crate::layouts`, scripts/xkb-layouts.py.
+#[derive(Debug)]
+pub struct Layout {
+    /// The XKB name: what `bt-kb-dxe.layout` names.
+    pub name: &'static str,
+    pub title: &'static str,
+    /// Per key, at index Shift + 2 AltGr (Right Alt) + 4 Caps Lock: the
+    /// character, 0 for none.
+    pub keys: [[u16; 8]; LAYOUT_KEYS],
+}
+
+/// The keys a layout gives characters to: usages 0x04-0x27 (letters and
+/// digits), 0x2D-0x38 (punctuation) and 0x64 (the ISO keyboards' key left
+/// of Z).
+pub const LAYOUT_KEYS: usize = 49;
+
+fn layout_key(usage: u16) -> Option<usize> {
+    match usage {
+        0x04..=0x27 => Some(usize::from(usage - 0x04)),
+        0x2D..=0x38 => Some(36 + usize::from(usage - 0x2D)),
+        0x64 => Some(48),
+        _ => None,
+    }
+}
+
+/// The default: US, by key position, as UEFI firmware reads a wired
+/// keyboard.
+pub fn us() -> &'static Layout {
+    &crate::layouts::LAYOUTS[0]
+}
+
+pub fn layout_named(name: &str) -> Option<&'static Layout> {
+    crate::layouts::LAYOUTS.iter().find(|l| l.name.eq_ignore_ascii_case(name))
+}
+
 const DIGITS: &[u8; 10] = b"1234567890";
 const SHIFTED_DIGITS: &[u8; 10] = b"!@#$%^&*()";
 // Usages 0x2D..=0x38: - = [ ] \ (non-US #) ; ' ` , . /
 const PUNCT: &[u8; 12] = b"-=[]\\#;'`,./";
 const SHIFTED_PUNCT: &[u8; 12] = b"_+{}|~:\"~<>?";
 
-/// The UEFI key a usage produces, or `None` for modifiers, lock keys and
-/// usages UEFI has no key for.
-pub fn translate(usage: u16, modifiers: u8, toggles: Toggles) -> Option<Key> {
+/// The UEFI key a usage produces, or `None` for modifiers, lock keys,
+/// usages UEFI has no key for, and keys the layout gives no character
+/// with these modifiers.
+pub fn translate(usage: u16, modifiers: u8, toggles: Toggles, layout: &Layout) -> Option<Key> {
     let shift = modifiers & modifier::SHIFT != 0;
-    let u = usize::from(usage);
+    if let Some(i) = layout_key(usage) {
+        let altgr = modifiers & modifier::RALT != 0;
+        let c = layout.keys[i][usize::from(shift) | usize::from(altgr) << 1 | usize::from(toggles.caps) << 2];
+        return (c != 0).then_some(Key { scan: scan::NULL, unicode: c });
+    }
     Some(match usage {
-        0x04..=0x1D => {
-            let c = b'a' + (usage - 0x04) as u8;
-            Key::ch(if shift != toggles.caps { c.to_ascii_uppercase() } else { c } as char)
-        }
-        0x1E..=0x27 => Key::ch((if shift { SHIFTED_DIGITS } else { DIGITS })[u - 0x1E] as char),
         0x28 | 0x58 => Key { scan: scan::NULL, unicode: chars::CARRIAGE_RETURN },
         0x29 => Key::sc(scan::ESC),
         0x2A => Key { scan: scan::NULL, unicode: chars::BACKSPACE },
         0x2B => Key { scan: scan::NULL, unicode: chars::TAB },
         0x2C => Key::ch(' '),
-        0x2D..=0x38 => Key::ch((if shift { SHIFTED_PUNCT } else { PUNCT })[u - 0x2D] as char),
         0x3A..=0x43 => Key::sc(scan::F1 + (usage - 0x3A)),
         0x44 => Key::sc(scan::F11),
         0x45 => Key::sc(scan::F12),
@@ -211,7 +247,6 @@ pub fn translate(usage: u16, modifiers: u8, toggles: Toggles) -> Option<Key> {
                 _ => return None, // keypad 5 without Num Lock
             }
         }
-        0x64 => Key::ch(if shift { '|' } else { '\\' }),
         0x68..=0x73 => Key::sc(scan::F13 + (usage - 0x68)),
         _ => return None,
     })
@@ -281,6 +316,8 @@ pub struct KeyboardState {
     held_len: usize,
     modifiers: u8,
     pub toggles: Toggles,
+    /// `None`: US ([`us`]).
+    pub layout: Option<&'static Layout>,
     repeat: Option<Repeat>,
     /// Repeats that ran for [`LOST_RELEASE_HINT_MS`] or longer and ended
     /// only with a report that also pressed another key: most likely their
@@ -325,7 +362,7 @@ impl KeyboardState {
                     pressed = true;
                 }
                 _ => {
-                    if let Some(key) = translate(usage, modifiers, self.toggles) {
+                    if let Some(key) = translate(usage, modifiers, self.toggles, self.layout.unwrap_or_else(us)) {
                         out(Event::Key { key, modifiers, toggles: self.toggles, repeat: false });
                         // The last key pressed repeats, if it may.
                         self.repeat =
@@ -364,7 +401,7 @@ impl KeyboardState {
         if now_ms < r.next_ms {
             return;
         }
-        match translate(r.usage, self.modifiers, self.toggles) {
+        match translate(r.usage, self.modifiers, self.toggles, self.layout.unwrap_or_else(us)) {
             Some(key) => {
                 out(Event::Key { key, modifiers: self.modifiers, toggles: self.toggles, repeat: true });
                 self.repeat = Some(Repeat { next_ms: now_ms + REPEAT_RATE_MS, ..r });
@@ -416,43 +453,103 @@ mod tests {
     }
 
     #[test]
+    fn the_us_layout_is_the_hand_written_one() {
+        // What bt-kb-dxe always typed (and the tables usage_for_ascii goes
+        // by), so the generated default changes nothing. Also a check on
+        // scripts/xkb-layouts.py's usage-to-key table.
+        let us = us();
+        assert_eq!(us.name, "us");
+        let expect = |usage: u16, plain: u8, shifted: u8, caps_inverts: bool| {
+            let (p, s) = (u16::from(plain), u16::from(shifted));
+            let with_caps = if caps_inverts { [s, p] } else { [p, s] };
+            let want = [p, s, p, s, with_caps[0], with_caps[1], with_caps[0], with_caps[1]];
+            assert_eq!(us.keys[layout_key(usage).unwrap()], want, "usage {usage:#04x}");
+        };
+        for i in 0..26u8 {
+            expect(0x04 + u16::from(i), b'a' + i, b'A' + i, true);
+        }
+        for i in 0..10 {
+            expect(0x1E + i as u16, DIGITS[i], SHIFTED_DIGITS[i], false);
+        }
+        for i in 0..12 {
+            expect(0x2D + i as u16, PUNCT[i], SHIFTED_PUNCT[i], false);
+        }
+        expect(0x64, b'\\', b'|', false);
+    }
+
+    #[test]
+    fn layouts_type_what_their_keys_say() {
+        let key = |layout: &str, usage: u16, modifiers: u8, caps: bool| {
+            let toggles = Toggles { caps, ..Toggles::default() };
+            translate(usage, modifiers, toggles, layout_named(layout).unwrap()).map(|k| char::from_u32(k.unicode.into()).unwrap())
+        };
+        // German: QWERTZ, @ on AltGr+Q, ß next to 0.
+        assert_eq!((key("de", 0x1C, 0, false), key("de", 0x1D, 0, false)), (Some('z'), Some('y')));
+        assert_eq!(key("de", 0x14, modifier::RALT, false), Some('@'));
+        assert_eq!(key("de", 0x2D, 0, false), Some('ß'));
+        // Hungarian: QWERTZ, 0 left of 1, @ on AltGr+V, ' on Shift+1.
+        assert_eq!((key("hu", 0x1C, 0, false), key("hu", 0x35, 0, false)), (Some('z'), Some('0')));
+        assert_eq!((key("hu", 0x19, modifier::RALT, false), key("hu", 0x1E, modifier::LSHIFT, false)), (Some('@'), Some('\'')));
+        assert_eq!((key("hu", 0x33, 0, false), key("hu", 0x33, 0, true)), (Some('é'), Some('É')));
+        // French: AZERTY, the digits on Shift.
+        assert_eq!((key("fr", 0x04, 0, false), key("fr", 0x14, 0, false)), (Some('q'), Some('a')));
+        assert_eq!((key("fr", 0x1E, 0, false), key("fr", 0x1E, modifier::RSHIFT, false)), (Some('&'), Some('1')));
+        // UK: " on Shift+2, the ISO keys.
+        assert_eq!((key("gb", 0x1F, modifier::LSHIFT, false), key("gb", 0x32, 0, false)), (Some('"'), Some('#')));
+        // Right Alt does nothing to a US key.
+        assert_eq!(key("us", 0x19, modifier::RALT, false), Some('v'));
+    }
+
+    #[test]
+    fn layouts_by_name() {
+        let names: Vec<&str> = crate::layouts::LAYOUTS.iter().map(|l| l.name).collect();
+        assert_eq!(names[0], "us");
+        assert!(names.iter().enumerate().all(|(i, n)| !names[..i].contains(n)), "{names:?}");
+        assert_eq!(layout_named("HU").map(|l| l.title), Some("Hungarian"));
+        assert!(layout_named("xx").is_none());
+        // The keyboard state types with the one it is given.
+        let mut s = KeyboardState { layout: layout_named("hu"), ..KeyboardState::default() };
+        assert_eq!(keys(&run(&mut s, 0, &[0x1C], 0)), "z");
+    }
+
+    #[test]
     fn letters_shift_and_caps_lock() {
         let off = Toggles::default();
         let caps = Toggles { caps: true, ..off };
-        assert_eq!(translate(0x04, 0, off), Some(Key::ch('a')));
-        assert_eq!(translate(0x04, modifier::LSHIFT, off), Some(Key::ch('A')));
-        assert_eq!(translate(0x1D, 0, caps), Some(Key::ch('Z')));
-        assert_eq!(translate(0x1D, modifier::RSHIFT, caps), Some(Key::ch('z')));
+        assert_eq!(translate(0x04, 0, off, us()), Some(Key::ch('a')));
+        assert_eq!(translate(0x04, modifier::LSHIFT, off, us()), Some(Key::ch('A')));
+        assert_eq!(translate(0x1D, 0, caps, us()), Some(Key::ch('Z')));
+        assert_eq!(translate(0x1D, modifier::RSHIFT, caps, us()), Some(Key::ch('z')));
         // Caps Lock leaves digits alone.
-        assert_eq!(translate(0x1E, 0, caps), Some(Key::ch('1')));
-        assert_eq!(translate(0x1E, modifier::LSHIFT, off), Some(Key::ch('!')));
+        assert_eq!(translate(0x1E, 0, caps, us()), Some(Key::ch('1')));
+        assert_eq!(translate(0x1E, modifier::LSHIFT, off, us()), Some(Key::ch('!')));
     }
 
     #[test]
     fn special_keys() {
         let off = Toggles::default();
-        assert_eq!(translate(0x28, 0, off), Some(Key { scan: 0, unicode: 0x0D }));
-        assert_eq!(translate(0x2A, 0, off), Some(Key { scan: 0, unicode: 0x08 }));
-        assert_eq!(translate(0x29, 0, off), Some(Key::sc(scan::ESC)));
-        assert_eq!(translate(0x3A, 0, off), Some(Key::sc(scan::F1)));
-        assert_eq!(translate(0x43, 0, off), Some(Key::sc(scan::F10)));
-        assert_eq!(translate(0x45, 0, off), Some(Key::sc(scan::F12)));
-        assert_eq!(translate(0x52, 0, off), Some(Key::sc(scan::UP)));
-        assert_eq!(translate(0x4C, 0, off), Some(Key::sc(scan::DELETE)));
-        assert_eq!(translate(0x2F, modifier::LSHIFT, off), Some(Key::ch('{')));
-        assert_eq!(translate(0x38, modifier::LSHIFT, off), Some(Key::ch('?')));
-        assert_eq!(translate(0xE1, 0, off), None);
-        assert_eq!(translate(0x39, 0, off), None);
+        assert_eq!(translate(0x28, 0, off, us()), Some(Key { scan: 0, unicode: 0x0D }));
+        assert_eq!(translate(0x2A, 0, off, us()), Some(Key { scan: 0, unicode: 0x08 }));
+        assert_eq!(translate(0x29, 0, off, us()), Some(Key::sc(scan::ESC)));
+        assert_eq!(translate(0x3A, 0, off, us()), Some(Key::sc(scan::F1)));
+        assert_eq!(translate(0x43, 0, off, us()), Some(Key::sc(scan::F10)));
+        assert_eq!(translate(0x45, 0, off, us()), Some(Key::sc(scan::F12)));
+        assert_eq!(translate(0x52, 0, off, us()), Some(Key::sc(scan::UP)));
+        assert_eq!(translate(0x4C, 0, off, us()), Some(Key::sc(scan::DELETE)));
+        assert_eq!(translate(0x2F, modifier::LSHIFT, off, us()), Some(Key::ch('{')));
+        assert_eq!(translate(0x38, modifier::LSHIFT, off, us()), Some(Key::ch('?')));
+        assert_eq!(translate(0xE1, 0, off, us()), None);
+        assert_eq!(translate(0x39, 0, off, us()), None);
     }
 
     #[test]
     fn keypad_follows_num_lock() {
         let num = Toggles { num: true, ..Toggles::default() };
-        assert_eq!(translate(0x59, 0, num), Some(Key::ch('1')));
-        assert_eq!(translate(0x62, 0, num), Some(Key::ch('0')));
-        assert_eq!(translate(0x59, 0, Toggles::default()), Some(Key::sc(scan::END)));
-        assert_eq!(translate(0x60, modifier::LSHIFT, num), Some(Key::sc(scan::UP)));
-        assert_eq!(translate(0x5D, 0, Toggles::default()), None);
+        assert_eq!(translate(0x59, 0, num, us()), Some(Key::ch('1')));
+        assert_eq!(translate(0x62, 0, num, us()), Some(Key::ch('0')));
+        assert_eq!(translate(0x59, 0, Toggles::default(), us()), Some(Key::sc(scan::END)));
+        assert_eq!(translate(0x60, modifier::LSHIFT, num, us()), Some(Key::sc(scan::UP)));
+        assert_eq!(translate(0x5D, 0, Toggles::default(), us()), None);
     }
 
     #[test]
@@ -611,7 +708,7 @@ mod tests {
         for c in (0x20u8..0x7F).map(char::from) {
             let (usage, shift) = usage_for_ascii(c).unwrap_or_else(|| panic!("no usage for {c:?}"));
             let modifiers = if shift { modifier::LSHIFT } else { 0 };
-            let key = translate(usage, modifiers, Toggles::default()).unwrap();
+            let key = translate(usage, modifiers, Toggles::default(), us()).unwrap();
             assert_eq!(key.unicode, c as u16, "{c:?} -> usage {usage:#04x}");
         }
         assert_eq!(usage_for_ascii('\n'), Some((0x28, false)));
