@@ -102,6 +102,9 @@ include!(concat!(env!("OUT_DIR"), "/pins.rs"));
 const FW_FILE: &str = "BT_RAM_CODE_MT7922_1_1_hdr.bin";
 const SELFTEST_FILE: &str = "bt-kb-dxe.selftest";
 const TIME_LIMIT_FILE: &str = "bt-kb-dxe.timelimit";
+/// The name of the keyboard layout to type with (`board-install.sh
+/// --layout`); without it, US.
+const LAYOUT_FILE: &str = "bt-kb-dxe.layout";
 /// Re-armed after every tick, so ticks never queue up behind each other;
 /// with the usual 10 ms firmware timer this gives a tick about every 10 ms.
 const TICK: Duration = Duration::from_millis(5);
@@ -132,6 +135,8 @@ struct Config {
     bond: Option<ExportedBond>,
     /// Power off after this many milliseconds (test sessions only).
     time_limit_ms: Option<u64>,
+    /// The keyboard layout (`LAYOUT_FILE`); `None`: US.
+    layout: Option<&'static uefi_bt::keymap::Layout>,
     /// Loaded from a UEFI shell, not by the firmware at boot.
     #[cfg_attr(not(feature = "pairing"), allow(dead_code))]
     from_shell: bool,
@@ -493,6 +498,15 @@ fn load(from_shell: bool) -> Status {
     if let Some(limit) = time_limit_ms {
         info!("test session: powering off {} s after the controller starts", limit / 1000);
     }
+    let layout = app::read_file(LAYOUT_FILE).ok().and_then(|data| {
+        let name = core::str::from_utf8(&data).unwrap_or("").trim();
+        let found = uefi_bt::keymap::layout_named(name);
+        match found {
+            Some(l) => info!("keyboard layout: {} ({}), from {LAYOUT_FILE}", l.name, l.title),
+            None => warn!("{LAYOUT_FILE} names a layout this build doesn't have ({:?}): typing with the US layout", name.get(..32).unwrap_or(name)),
+        }
+        found
+    });
     #[cfg(feature = "pairing")]
     let pair_wait_ms = {
         match pairing {
@@ -513,6 +527,7 @@ fn load(from_shell: bool) -> Status {
             fw,
             bond,
             time_limit_ms,
+            layout,
             from_shell,
             #[cfg(feature = "pairing")]
             pairing,
@@ -877,7 +892,11 @@ fn start_driver(controller: Handle, agent: Handle) -> Result<(), Status> {
             violation: None,
             refusals_logged: 0,
             smp_logged: false,
-            keyboard: KeyboardState::default(),
+            keyboard: {
+                let mut keyboard = KeyboardState::default();
+                keyboard.layout = config().and_then(|c| c.layout);
+                keyboard
+            },
             dead: false,
             handed_off: false,
             started_ms: clock::now_ms(),

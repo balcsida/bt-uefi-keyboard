@@ -102,6 +102,9 @@
 #      scripts/bond-handoff.py opens it with the private key (and with no
 #      other), it is the key the keyboard holds, and written into a BlueZ
 #      key store it reads back as the same bond.
+#  27. keyboard layouts (bt-kb-dxe.layout): with hu, the keys at the US
+#      positions of y and z, AltGr+V and Shift+3 type z, y, @ and +; a name
+#      the build doesn't have types US, with a warning.
 # The driver's log (QEMU debug console, port 0x402) is shown after each run.
 # ONLY="1 3" runs just those cases.
 #
@@ -1675,4 +1678,47 @@ BLUEZ_DIR="$h/os/bluez" KEYS_DIR="$h/os/keys" SUDO_USER="$(id -un)" "$ROOT/scrip
 check "written into a BlueZ key store, it reads back as the same bond (and a second import has nothing to do)" \
   "[ -n \"\$(python3 -I $ROOT/scripts/bond-digest.py $h/os/got.bond 2>/dev/null)\" ] && [ \"\$(python3 -I $ROOT/scripts/bond-digest.py $h/os/got.bond)\" = \"\$(python3 -I $ROOT/scripts/bond-digest.py $h/os/keys/C00000000001.bond 2>/dev/null)\" ] && grep -q 'nothing to do' <<<'$again'"
 check "the files with the key are private" "[ \"\$(stat -c %a $h/os/got.bond $h/os/bluez/02:00:00:00:00:02/C0:00:00:00:00:01/info | sort -u)\" = 600 ]"
+fi
+
+if want 27; then
+echo
+echo "##### 27. keyboard layouts: bt-kb-dxe.layout"
+# The emulator types US key positions (as usages); what arrives depends on
+# the layout the driver types with.
+layout_case () {  # NAME LAYOUT
+  emu_esp "$1"
+  printf '%s\n' "$2" > "$work/$1/esp/bt-kb-dxe.layout"
+  cat > "$work/$1/emu.script" <<'EOF'
+set idle off
+wait initiating 30000
+sleep 200
+type echo yz
+# AltGr+V, then Shift+3.
+report 40 19
+report 00
+report 02 20
+report 00
+type {enter}
+wait encrypted 10000
+wait sent 20000
+wait att-quiet-ms >= 400 20000
+sleep 500
+# Not reset -s: on most layouts the US key of - types something else.
+type reset{enter}
+wait sent 5000
+EOF
+  EMU_SCRIPT="$work/$1/emu.script" run_qemu "$1"
+  shell_after_load "$1"
+}
+layout_case layout-hu hu
+k="$work/layout-hu"
+check "a. with hu: QWERTZ, @ on AltGr+V, + on Shift+3" "grep -qx 'zy@+' $k/shell.txt"
+check "   and the driver says which layout it types with" "grep -q 'keyboard layout: hu (Hungarian), from bt-kb-dxe.layout' $k/driver.log"
+emu_verdict layout-hu
+layout_case layout-xx xx
+k="$work/layout-xx"
+# (The shell's echo stops at #, a comment: the command line shows it.)
+check "b. a layout the build doesn't have: US (Right Alt does nothing to V), with a warning" \
+  "grep -qF 'FS0:\\> echo yzv#' $k/shell.txt && grep -q 'bt-kb-dxe.layout names a layout this build doesn.t have' $k/driver.log"
+emu_verdict layout-xx
 fi

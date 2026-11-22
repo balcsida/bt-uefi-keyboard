@@ -10,6 +10,10 @@
 #   - bt-kb-dxe.efi (build it first, as yourself: scripts/build-rust.sh);
 #   - the MT7922 firmware image, from linux-firmware: the driver only reads
 #     it to ask the chip whether its firmware is loaded, and never uploads;
+#   - bt-kb-dxe.layout, only with --layout NAME: the keyboard layout to type
+#     with (one of rust/uefi-bt/src/layouts.rs; --layout us removes it, US
+#     being the default). It changes nothing else, and takes effect at the
+#     next boot;
 #   - (a driver built to pair in firmware, BT_KB_FEATURES=pairing, needs no
 #     bond: with none in qemu/keys/, none is installed, and the driver
 #     offers pairing at boot. --pair asks an installed one for a new
@@ -66,15 +70,25 @@ SBCTL_KEYS="${SBCTL_KEYS:-/var/lib/sbctl/keys}"
 dry=""
 mode=install
 force=""
+layout=""
 for arg in "$@"; do
+  if [ "$mode" = layout ] && [ -z "$layout" ]; then
+    layout="$arg"
+    continue
+  fi
   case "$arg" in
     --dry-run) dry=1 ;;
     --remove) mode=remove ;;
     --pair) mode=pair ;;
+    --layout) mode=layout ;;
     --force) force=1 ;;
-    *) echo "usage: $0 [--dry-run] [--pair | --remove [--force]]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--dry-run] [--pair | --layout NAME | --remove [--force]]" >&2; exit 2 ;;
   esac
 done
+if [ "$mode" = layout ] && [ -z "$layout" ]; then
+  echo "--layout needs a name: one of $(sed -n 's/^ *name: "\(.*\)",$/\1/p' "$(dirname "$0")/../rust/uefi-bt/src/layouts.rs" | tr '\n' ' ')" >&2
+  exit 2
+fi
 
 run () {
   if [ -n "$dry" ]; then
@@ -157,7 +171,7 @@ if [ "$mode" = remove ]; then
   [ -e "$marker" ] && run rm -f "$marker"
   "$ROOT/scripts/board-diag.sh" --remove ${dry:+--dry-run}
   remove_entries
-  for f in bt-kb-dxe.efi btlog.efi bt-kb-dxe.sealed bt-kb-dxe.pair "$FW_NAME"; do
+  for f in bt-kb-dxe.efi btlog.efi bt-kb-dxe.sealed bt-kb-dxe.pair bt-kb-dxe.layout "$FW_NAME"; do
     [ -e "$DEST/$f" ] && run rm -f "$DEST/$f"
   done
   for f in "$DEST"/*.bond; do
@@ -239,6 +253,28 @@ fi
 # What the build can do (scripts/build-rust.sh writes it next to it).
 pairs=""
 grep -qxE 'pairing|insecure-legacy-pairing' "$(dirname "$DRIVER")/bt-kb-dxe.features" 2>/dev/null && pairs=1
+
+if [ "$mode" = layout ]; then
+  # The keyboard layout, for the driver to read at the next boot.
+  layouts="$ROOT/rust/uefi-bt/src/layouts.rs"
+  # (sed, not grep: no match must not end the script under pipefail.)
+  title="$(sed -n "/^        name: \"$layout\",\$/{n;s/^ *title: \"\(.*\)\",\$/\1/p}" "$layouts")"
+  if [ -z "$title" ]; then
+    echo "No layout \"$layout\". The layouts: $(sed -n 's/^ *name: "\(.*\)",$/\1/p' "$layouts" | tr '\n' ' ')" >&2
+    exit 2
+  fi
+  if [ "$layout" = us ]; then
+    [ -e "$DEST/bt-kb-dxe.layout" ] && run rm -f "$DEST/bt-kb-dxe.layout"
+  elif [ -n "$dry" ]; then
+    echo "  would write \"$layout\" to $DEST/bt-kb-dxe.layout"
+  else
+    mkdir -p "$DEST"
+    printf '%s\n' "$layout" > "$DEST/bt-kb-dxe.layout"
+  fi
+  echo "From the next boot the Bluetooth keyboard types with the $title layout ($layout)."
+  [ "$layout" = us ] || echo "A setup password with keys that differ from the US layout then types differently than on a wired keyboard, which the firmware reads as US."
+  exit 0
+fi
 
 if [ "$mode" = pair ]; then
   # Ask the installed driver for a new pairing at the next boot. The bond
