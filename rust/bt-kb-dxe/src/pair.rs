@@ -2,6 +2,11 @@
 //! pairing mode, connect to it, and pair with a passkey the PC shows and
 //! the user types on the keyboard.
 //!
+//! A mouse has no keys to type a passkey on: it pairs by Just Works, once
+//! the user has confirmed the mouse the screen names with Enter on the
+//! (bonded, connected) keyboard. That authenticates nothing either: it
+//! makes sure there is a user, who wants this mouse.
+//!
 //! This is the host-stack side, a part of the session future. It decides
 //! nothing about trust by itself:
 //! - **Who may be paired with** is what the scan hears (`uefi_bt::adv`):
@@ -30,6 +35,8 @@ use trouble_host::prelude::*;
 use uefi_bt::adv::{Candidate, Candidates};
 use uefi_bt::bond::{addr_text, wipe_bytes};
 use uefi_bt::clock;
+use uefi_bt::keymap::Key;
+use uefi_bt::tap::{KEYBOARD, MOUSE};
 
 use crate::session::{self, Ctrl, Pool, Shared};
 
@@ -55,6 +62,8 @@ const PAIRING_LIMIT: Duration = Duration::from_secs(60);
 /// while the user reads and types. TrouBLE 0.8 doesn't tell its user when
 /// that time is up, so the driver counts it too.
 const PASSKEY_LIMIT: Duration = Duration::from_secs(30);
+/// How long the screen asks whether to pair with a mouse.
+const CONFIRM_LIMIT: Duration = Duration::from_secs(30);
 
 /// What the screen shows.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -62,6 +71,10 @@ pub enum Stage {
     #[default]
     Off,
     Searching,
+    /// A mouse, for the user to confirm on the keyboard.
+    Confirm {
+        name: String,
+    },
     Connecting {
         name: String,
     },
@@ -89,6 +102,9 @@ pub struct NewBond {
     pub ediv: u16,
     pub rand: [u8; 8],
     pub secure_connections: bool,
+    /// Paired with the passkey (always, for a keyboard).
+    pub authenticated: bool,
+    pub mouse: bool,
     pub name: String,
 }
 
@@ -131,9 +147,35 @@ pub struct PairShared {
     pub failed: Cell<Option<(bool, u8)>>,
     /// Advertising reports the scan has brought, for the log.
     pub heard: Cell<u32>,
+    /// Enter on the keyboard, while a mouse is shown (`Stage::Confirm`).
+    pub confirmed: Cell<bool>,
 }
 
 impl PairShared {
+    /// The offer is for a mouse (`found` collects mice).
+    pub fn for_mouse(&self) -> bool {
+        self.found.borrow().mouse()
+    }
+
+    /// A mouse is being paired: the keyboard's keys answer the screen,
+    /// and go nowhere else.
+    pub fn takes_keys(&self) -> bool {
+        self.offered.get() && self.go.get() && !self.over.get() && self.for_mouse()
+    }
+
+    /// A key on the keyboard while it does: Enter pairs the mouse shown,
+    /// Esc ends the offer.
+    pub fn key(&self, key: Key) {
+        const ENTER: u16 = 0x0D;
+        const SCAN_ESC: u16 = 0x17;
+        if key.unicode == ENTER && matches!(*self.stage.borrow(), Stage::Confirm { .. }) {
+            self.confirmed.set(true);
+        } else if key.scan == SCAN_ESC {
+            log::info!("pairing: Esc on the keyboard ended the offer");
+            self.end();
+        }
+    }
+
     fn show(&self, stage: Stage) {
         *self.stage.borrow_mut() = stage;
     }
@@ -163,8 +205,9 @@ pub async fn offer(
     shared: &'static Shared,
 ) -> Option<Connection<'static, Pool>> {
     let p = &shared.pairing;
+    let what = if p.for_mouse() { "mouse" } else { "keyboard" };
     log::info!(
-        "pairing: looking for a keyboard in pairing mode ({})",
+        "pairing: looking for a {what} in pairing mode ({})",
         if LEGACY { "LE legacy pairing allowed: built with insecure-legacy-pairing" } else { "Secure Connections only" }
     );
     loop {
@@ -179,12 +222,16 @@ pub async fn offer(
         let candidate = find(central, shared).await?;
         let name = label(&candidate);
         log::info!(
-            "pairing: {} ({}, {} dBm) says it is a keyboard in pairing mode: connecting",
+            "pairing: {} ({}, {} dBm) says it is a {what} in pairing mode: {}",
             addr_text(&candidate.addr),
             if candidate.name.is_some() { name.as_str() } else { "no name heard" },
-            candidate.rssi
+            candidate.rssi,
+            if p.for_mouse() { "asking the user" } else { "connecting" }
         );
         p.busy.set(true);
+        if p.for_mouse() && !confirmed(p, &name).await {
+            return None;
+        }
         p.link_encrypted.set(None);
         p.failed.set(None);
         p.candidate.set(Some((candidate.addr, candidate.random)));
@@ -211,6 +258,29 @@ pub async fn offer(
                 Timer::after(Duration::from_secs(3)).await;
             }
         }
+    }
+}
+
+/// Show the mouse, and wait for Enter on the keyboard. `false`: the offer
+/// is over (Esc, another keyboard's key, or no answer in time).
+async fn confirmed(p: &PairShared, name: &str) -> bool {
+    p.confirmed.set(false);
+    p.show(Stage::Confirm { name: String::from(name) });
+    let asked = Instant::now();
+    loop {
+        if p.confirmed.take() {
+            log::info!("pairing: the user confirmed the mouse on the keyboard");
+            return true;
+        }
+        if p.over.get() {
+            return false;
+        }
+        if asked.elapsed() > CONFIRM_LIMIT {
+            log::info!("pairing: the mouse wasn't confirmed within {} s", CONFIRM_LIMIT.as_secs());
+            p.end();
+            return false;
+        }
+        Timer::after(Duration::from_millis(20)).await;
     }
 }
 
@@ -296,8 +366,9 @@ fn reason_text(e: &Error) -> String {
     })
 }
 
-/// The driver's own conditions on a pairing's result.
-fn check(level: SecurityLevel, bond: &Option<BondInformation>, candidate: &Candidate) -> Result<(), String> {
+/// The driver's own conditions on a pairing's result. A mouse may pair by
+/// Just Works (`mouse`): the user confirmed it.
+fn check(level: SecurityLevel, bond: &Option<BondInformation>, candidate: &Candidate, mouse: bool) -> Result<(), String> {
     let Some(bond) = bond else {
         return Err(String::from("it doesn't keep a bond, so it would have to be paired at every boot"));
     };
@@ -307,7 +378,7 @@ fn check(level: SecurityLevel, bond: &Option<BondInformation>, candidate: &Candi
     if !bond.is_bonded {
         return Err(String::from("it handed over no key for later connections, so it would have to be paired at every boot"));
     }
-    if level != SecurityLevel::EncryptedAuthenticated || bond.security_level != SecurityLevel::EncryptedAuthenticated {
+    if !mouse && (level != SecurityLevel::EncryptedAuthenticated || bond.security_level != SecurityLevel::EncryptedAuthenticated) {
         return Err(String::from(
             "it paired without the passkey (Just Works), which proves nothing about which device it is",
         ));
@@ -440,9 +511,11 @@ async fn pairing(
             }
             ConnectionEvent::PairingFailed(e) => return Err(reason_text(&e)),
             ConnectionEvent::Disconnected { reason } => return Err(alloc::format!("it disconnected ({reason:?})")),
-            ConnectionEvent::RequestConnectionParams(req) => session::answer(stack, req).await,
+            ConnectionEvent::RequestConnectionParams(req) => {
+                session::answer(stack, req, if p.for_mouse() { MOUSE } else { KEYBOARD }).await;
+            }
             ConnectionEvent::PairingComplete { security_level, bond } => {
-                check(security_level, &bond, candidate)?;
+                check(security_level, &bond, candidate, p.for_mouse())?;
                 let Some(bond) = bond else { unreachable!() };
                 // shortcut: a legacy key handed over with EDIV and Rand both zero is taken for a Secure
                 // Connections one (it still works); read the SC bit off the Pairing Response if the label matters.
@@ -461,6 +534,8 @@ async fn pairing(
                     ediv: bond.ediv,
                     rand: bond.rand,
                     secure_connections: !legacy,
+                    authenticated: security_level == SecurityLevel::EncryptedAuthenticated,
+                    mouse: p.for_mouse(),
                     name: String::from(name),
                 });
                 let asked = Instant::now();

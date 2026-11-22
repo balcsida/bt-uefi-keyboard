@@ -34,6 +34,10 @@
 //!   it. `bt-kb-dxe.pair` next to the driver asks for a new pairing at
 //!   the next boot; a bond installed from the OS afterwards replaces a
 //!   paired one.
+//! - **A mouse** has the same, in variables of its own: `BtKbMouseBond`
+//!   (from a `*.bond` file with `kind=mouse`, pinned as a mouse's) and
+//!   `BtKbMousePaired`; `bt-kb-dxe.pairmouse` asks for a mouse pairing. Its
+//!   bond isn't sealed to the TPM.
 
 use alloc::string::String;
 
@@ -48,10 +52,15 @@ use crate::dlog::VENDOR;
 const NAME: &CStr16 = cstr16!("BtKbBond");
 /// The bond of a pairing done in firmware.
 const PAIRED: &CStr16 = cstr16!("BtKbPaired");
+const MOUSE_NAME: &CStr16 = cstr16!("BtKbMouseBond");
+const MOUSE_PAIRED: &CStr16 = cstr16!("BtKbMousePaired");
 pub const MARKER: &str = "bt-kb-dxe.forget";
 /// Asks for a new pairing in firmware at this boot (once).
 #[cfg(feature = "pairing")]
 pub const PAIR_MARKER: &str = "bt-kb-dxe.pair";
+/// ... and for a mouse pairing.
+#[cfg(feature = "pairing")]
+pub const MOUSE_PAIR_MARKER: &str = "bt-kb-dxe.pairmouse";
 
 /// Where this boot's bond came from, for the log and the boot record.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,22 +101,26 @@ fn trusted(bond: &ExportedBond, pins: &[[u8; 32]]) -> bool {
 }
 
 fn read_stored() -> Option<ExportedBond> {
-    read_variable(NAME)
+    read_variable(NAME, false)
 }
 
-fn read_variable(name: &CStr16) -> Option<ExportedBond> {
+/// `mouse`: the variable is a mouse's (a record doesn't say).
+fn read_variable(name: &CStr16, mouse: bool) -> Option<ExportedBond> {
     let mut buf = [0u8; RECORD_LEN + 1];
     let bond = runtime::get_variable(name, &VENDOR, &mut buf).ok().and_then(|(data, attrs)| {
         // A variable someone made with other attributes isn't ours.
         (attrs == attributes()).then(|| ExportedBond::from_record(data).ok()).flatten()
     });
     wipe_bytes(&mut buf);
-    bond
+    bond.map(|mut bond| {
+        bond.mouse = mouse;
+        bond
+    })
 }
 
-/// Copy the bond into the variable; `true` once it reads back right.
+/// Copy the bond into its variable; `true` once it reads back right.
 fn store(bond: &ExportedBond) -> bool {
-    store_variable(NAME, bond)
+    store_variable(if bond.mouse { MOUSE_NAME } else { NAME }, bond)
 }
 
 fn store_variable(name: &CStr16, bond: &ExportedBond) -> bool {
@@ -132,6 +145,9 @@ fn forget() {
         Err(e) => error!("deleting the stored bond failed: {:?}", e.status()),
     }
     forget_paired("as asked");
+    for name in [MOUSE_NAME, MOUSE_PAIRED] {
+        delete(name, "the mouse's bond", "as asked");
+    }
     if let Err(e) = app::delete_file(MARKER) {
         warn!("deleting {MARKER} failed: {e}");
     }
@@ -141,35 +157,62 @@ fn forget() {
 /// with the `pairing` feature asks.
 #[cfg(feature = "pairing")]
 pub fn paired() -> Option<ExportedBond> {
-    read_variable(PAIRED)
+    read_variable(PAIRED, false)
 }
 
-/// Keep the bond of a pairing done at this boot; `true` once it reads
-/// back right.
+/// Keep the bond of a pairing done at this boot (a keyboard's or a
+/// mouse's); `true` once it reads back right.
 #[cfg(feature = "pairing")]
 pub fn store_paired(bond: &ExportedBond) -> bool {
-    store_variable(PAIRED, bond)
+    store_variable(if bond.mouse { MOUSE_PAIRED } else { PAIRED }, bond)
 }
 
 fn forget_paired(why: &str) {
-    match runtime::delete_variable(PAIRED, &VENDOR) {
-        Ok(()) => info!("the bond paired in firmware was deleted, {why}"),
+    delete(PAIRED, "the bond paired in firmware", why);
+}
+
+fn delete(name: &CStr16, what: &str, why: &str) {
+    match runtime::delete_variable(name, &VENDOR) {
+        Ok(()) => info!("{what} ({name}) was deleted, {why}"),
         Err(e) if e.status() == uefi::Status::NOT_FOUND => {}
-        Err(e) => error!("deleting the bond paired in firmware failed: {:?}", e.status()),
+        Err(e) => error!("deleting {what} ({name}) failed: {:?}", e.status()),
     }
 }
 
-/// `bt-kb-dxe.pair` next to the driver: a new pairing is asked for. The
-/// marker is deleted, so it asks once.
+/// `marker` next to the driver (`PAIR_MARKER`, `MOUSE_PAIR_MARKER`): a
+/// new pairing is asked for. The marker is deleted, so it asks once.
 #[cfg(feature = "pairing")]
-pub fn pairing_requested() -> bool {
-    if app::read_file(PAIR_MARKER).is_err() {
+pub fn pairing_requested(marker: &str) -> bool {
+    if app::read_file(marker).is_err() {
         return false;
     }
-    if let Err(e) = app::delete_file(PAIR_MARKER) {
-        warn!("deleting {PAIR_MARKER} failed ({e}): it will ask for a pairing again at the next boot");
+    if let Err(e) = app::delete_file(marker) {
+        warn!("deleting {marker} failed ({e}): it will ask for a pairing again at the next boot");
     }
     true
+}
+
+/// The mouse's bond, if it has one: from a trusted `*.bond` file with
+/// `kind=mouse` (imported into `BtKbMouseBond`), else paired in firmware,
+/// else stored. As the keyboard's, but never sealed.
+pub fn load_mouse(pins: &[[u8; 32]]) -> Option<(ExportedBond, Source)> {
+    if let Some(found) = import_files(pins, true, true) {
+        delete(MOUSE_PAIRED, "the mouse's bond paired in firmware", "replaced by the bond just installed");
+        return Some(found);
+    }
+    #[cfg(feature = "pairing")]
+    if let Some(bond) = read_variable(MOUSE_PAIRED, true) {
+        return Some((bond, Source::Paired));
+    }
+    match read_variable(MOUSE_NAME, true) {
+        Some(bond) if trusted(&bond, pins) => Some((bond, Source::Stored)),
+        Some(mut bond) => {
+            bond.wipe();
+            warn!("the stored mouse bond isn't one this driver was built for (re-paired? install the new bond): no mouse");
+            None
+        }
+        None => None,
+    }
 }
 
 /// Delete `BtKbBond`, and a bond paired in firmware before the seal was
@@ -197,7 +240,7 @@ pub fn load(pins: &[[u8; 32]], unsealed: Option<ExportedBond>, keep_copy: bool) 
             "this build trusts no bond: build it with BT_KB_BOND_DIGESTS (scripts/build-rust.sh does that from qemu/keys/*.bond)",
         ));
     }
-    let imported = import_files(pins, keep_copy);
+    let imported = import_files(pins, keep_copy, false);
     if !keep_copy {
         drop_stored();
     }
@@ -227,9 +270,13 @@ pub fn load(pins: &[[u8; 32]], unsealed: Option<ExportedBond>, keep_copy: bool) 
     }
 }
 
-/// A trusted `*.bond` file next to the driver: imported into `BtKbBond`
-/// and deleted (`store`), or with `store` false only deleted.
-fn import_files(pins: &[[u8; 32]], store_it: bool) -> Option<(ExportedBond, Source)> {
+/// A trusted `*.bond` file next to the driver, a mouse's (`mouse`) or a
+/// keyboard's: imported into its variable and deleted (`store`), or with
+/// `store` false only deleted. Files of the other kind are left alone.
+fn import_files(pins: &[[u8; 32]], store_it: bool, mouse: bool) -> Option<(ExportedBond, Source)> {
+    if pins.is_empty() {
+        return None;
+    }
     for name in app::files_with_suffix(".bond").unwrap_or_default() {
         let mut data = match app::read_file(&name) {
             Ok(data) => data,
@@ -247,6 +294,10 @@ fn import_files(pins: &[[u8; 32]], store_it: bool) -> Option<(ExportedBond, Sour
                 continue;
             }
         };
+        if bond.mouse != mouse {
+            bond.wipe();
+            continue;
+        }
         if !trusted(&bond, pins) {
             error!("{name} is a bond this driver wasn't built for (another device, or re-paired without a rebuild): ignoring it");
             bond.wipe();

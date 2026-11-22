@@ -47,6 +47,7 @@ mod sealed;
 mod dlog;
 #[cfg(feature = "pairing")]
 mod pair;
+mod pointer;
 mod record;
 mod safety;
 #[cfg(feature = "pairing")]
@@ -85,7 +86,7 @@ use uefi_bt::bond::{addr_text, ExportedBond};
 use uefi_bt::embassy::{Inbox, InboxTransport};
 use uefi_bt::keymap::{Event as KeyEvent, Key, KeyboardState};
 use uefi_bt::link::{encryption_change_as_v1, notification, Notification};
-use uefi_bt::tap::{BondKey, LinkGuard, LinkTap, SmpFilter, TapEvent, Verdict};
+use uefi_bt::tap::{BondKey, LinkGuard, LinkTap, SmpFilter, TapEvent, Verdict, KEYBOARD, MOUSE};
 use uefi_bt::{app, clock, DisconnectOutcome, HciError, UsbHci, ACL_BUF, HCI_OP_READ_BD_ADDR, MTK_VENDOR_ID};
 use uefi_raw::protocol::driver::{ComponentName2Protocol, DriverBindingProtocol};
 use uefi_raw::protocol::misc::ResetNotificationProtocol;
@@ -133,6 +134,8 @@ struct Config {
     /// The bond this boot starts with. None before a first pairing in
     /// firmware (only a build with the `pairing` feature starts without).
     bond: Option<ExportedBond>,
+    /// The mouse's bond, if there is a mouse.
+    mouse: Option<ExportedBond>,
     /// Power off after this many milliseconds (test sessions only).
     time_limit_ms: Option<u64>,
     /// The keyboard layout (`LAYOUT_FILE`); `None`: US.
@@ -146,6 +149,9 @@ struct Config {
     /// How long the boot waits for a pairing to begin.
     #[cfg(feature = "pairing")]
     pair_wait_ms: u64,
+    /// A mouse pairing is offered at this boot (`bondstore::MOUSE_PAIR_MARKER`).
+    #[cfg(feature = "pairing")]
+    pair_mouse: bool,
 }
 
 /// Test hook: seconds the boot waits for a pairing to begin.
@@ -209,6 +215,16 @@ struct Link {
     stale_dropped: u32,
 }
 
+/// The mouse, as the driver sees its link.
+struct MouseSide {
+    tap: LinkTap,
+    connected_ms: u64,
+    /// Reports decoded since the driver started.
+    reports: u32,
+    /// Reports that didn't match the layout.
+    bad: u32,
+}
+
 /// The tick's part in pairing in firmware.
 #[cfg(feature = "pairing")]
 struct PairingSide {
@@ -236,6 +252,9 @@ struct Driver {
     future: Option<Pin<Box<dyn Future<Output = ()>>>>,
     timer: Option<Event>,
     child: Option<Child>,
+    /// The mouse's Simple Pointer, if there is a mouse.
+    pointer: Option<pointer::PointerChild>,
+    mouse: Option<MouseSide>,
     /// What may become a keystroke: the link as the driver sees it, and the
     /// guard the host stack's packets pass on their way to the controller.
     tap: LinkTap,
@@ -318,6 +337,8 @@ fn main() -> Status {
 /// and readable by anyone there, which is why it is encrypted.
 #[cfg(feature = "pairing")]
 const HAND_OFF: &uefi::CStr16 = uefi::cstr16!("BtKbHandOff");
+#[cfg(feature = "pairing")]
+const MOUSE_HAND_OFF: &uefi::CStr16 = uefi::cstr16!("BtKbMouseHandOff");
 
 /// Hand a bond that was paired in firmware to the OS: encrypted to the
 /// public key this driver was built with (`uefi_bt::handoff`), for
@@ -344,8 +365,9 @@ fn hand_off_bond(bond: &ExportedBond, rng: &mut uefi_bt::rng::Rng) {
         return;
     };
     let attributes = VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
-    match uefi::runtime::set_variable(HAND_OFF, &dlog::VENDOR, attributes, &blob) {
-        Ok(()) => info!("the bond is handed to the OS, encrypted to the build's hand-off key (BtKbHandOff, {} bytes)", blob.len()),
+    let name = if bond.mouse { MOUSE_HAND_OFF } else { HAND_OFF };
+    match uefi::runtime::set_variable(name, &dlog::VENDOR, attributes, &blob) {
+        Ok(()) => info!("the bond is handed to the OS, encrypted to the build's hand-off key ({name}, {} bytes)", blob.len()),
         Err(e) => error!("handing the bond to the OS failed: {:?}", e.status()),
     }
 }
@@ -358,7 +380,7 @@ fn bond_or_pairing(
     keep_copy: bool,
 ) -> (Result<Option<(ExportedBond, bondstore::Source)>, String>, Option<screen::Why>) {
     use bondstore::Source;
-    let requested = bondstore::pairing_requested();
+    let requested = bondstore::pairing_requested(bondstore::PAIR_MARKER);
     if !keep_copy {
         // A seal with fallback=no allows no copy of the key outside the
         // TPM, and a bond paired here would be one: the driver can't seal.
@@ -493,6 +515,36 @@ fn load(from_shell: bool) -> Status {
             return Status::NOT_FOUND;
         }
     };
+    // One pairing per boot, and the user confirms a mouse on the keyboard:
+    // with a keyboard pairing at this boot, the marker waits for the next.
+    #[cfg(feature = "pairing")]
+    let pair_mouse = match (&bond, pairing.is_none()) {
+        (Some(_), true) => bondstore::pairing_requested(bondstore::MOUSE_PAIR_MARKER),
+        _ => {
+            if app::read_file(bondstore::MOUSE_PAIR_MARKER).is_ok() {
+                info!("{}: a mouse is paired at a boot with a working keyboard, not at this one", bondstore::MOUSE_PAIR_MARKER);
+            }
+            false
+        }
+    };
+    #[cfg(not(feature = "pairing"))]
+    let pair_mouse = false;
+    // A boot that pairs a mouse starts without the old one: the new one
+    // replaces it.
+    let mouse = if pair_mouse {
+        info!("bt-kb-dxe.pairmouse asked for a mouse pairing: offered at this boot");
+        None
+    } else {
+        bondstore::load_mouse(TRUSTED_BONDS).map(|(bond, source)| {
+            info!("mouse: {} ({})", bond.summary(), source.text());
+            #[cfg(feature = "pairing")]
+            if source == bondstore::Source::Paired {
+                let mut rng = uefi_bt::tcg::open().map_or_else(|| uefi_bt::rng::Rng::new(&[]), |mut tcg| uefi_bt::tcg::session_rng(&mut tcg));
+                hand_off_bond(&bond, &mut rng);
+            }
+            bond
+        })
+    };
     let seconds_in = |file: &str| app::read_file(file).ok().and_then(|data| core::str::from_utf8(&data).ok()?.trim().parse::<u64>().ok());
     let time_limit_ms = seconds_in(TIME_LIMIT_FILE).map(|seconds| seconds * 1000);
     if let Some(limit) = time_limit_ms {
@@ -512,7 +564,7 @@ fn load(from_shell: bool) -> Status {
         match pairing {
             Some(screen::Why::Unpaired) => info!("no keyboard is paired with this PC: pairing is offered at this boot"),
             Some(screen::Why::Requested) => info!("{} asked for a new pairing: offered at this boot", bondstore::PAIR_MARKER),
-            None => {}
+            Some(screen::Why::Mouse) | None => {}
         }
         if pairing.is_some() {
             record::update(|r| {
@@ -526,6 +578,7 @@ fn load(from_shell: bool) -> Status {
         Box::into_raw(Box::new(Config {
             fw,
             bond,
+            mouse,
             time_limit_ms,
             layout,
             from_shell,
@@ -533,6 +586,8 @@ fn load(from_shell: bool) -> Status {
             pairing,
             #[cfg(feature = "pairing")]
             pair_wait_ms,
+            #[cfg(feature = "pairing")]
+            pair_mouse,
         })),
         Ordering::Release,
     );
@@ -787,9 +842,10 @@ fn start_driver(controller: Handle, agent: Handle) -> Result<(), Status> {
     let hci: &'static RefCell<UsbHci> = Box::leak(Box::new(RefCell::new(hci)));
     let inbox: &'static Inbox = Box::leak(Box::default());
     let shared: &'static Shared = Box::leak(Box::default());
-    let resources: &'static mut HostResources<Pool, 1, 4> = Box::leak(Box::new(HostResources::new()));
+    // Two connections: the keyboard's and the mouse's.
+    let resources: &'static mut HostResources<Pool, 2, 4> = Box::leak(Box::new(HostResources::new()));
     #[cfg(feature = "pairing")]
-    let resources_memory = (core::ptr::from_mut(resources).cast::<u8>(), size_of::<HostResources<Pool, 1, 4>>());
+    let resources_memory = (core::ptr::from_mut(resources).cast::<u8>(), size_of::<HostResources<Pool, 2, 4>>());
     let key = match &cfg.bond {
         Some(bond) => BondKey::new(bond.ediv, bond.rand_bytes(), bond.ltk),
         None => BondKey::none(),
@@ -810,8 +866,32 @@ fn start_driver(controller: Handle, agent: Handle) -> Result<(), Status> {
         }
     }
     shared.keyboard.set(cfg.bond.as_ref().map(|bond| (bond.peer, bond.peer_is_random)));
+    let mouse = cfg.mouse.as_ref().filter(|bond| match stack.add_bond_information(bond_information(bond)) {
+        Ok(()) => true,
+        Err(e) => {
+            error!("importing the mouse's bond failed ({e:?}): no mouse at this boot");
+            false
+        }
+    });
+    if let Some(bond) = mouse {
+        guard.set_key(MOUSE, BondKey::new(bond.ediv, bond.rand_bytes(), bond.ltk));
+        shared.mouse.set(Some((bond.peer, bond.peer_is_random)));
+    }
     #[cfg(feature = "pairing")]
-    if cfg.pairing.is_some() {
+    let pairing_mouse = cfg.pair_mouse;
+    #[cfg(not(feature = "pairing"))]
+    let pairing_mouse = false;
+    let mouse_tap = match mouse {
+        Some(bond) => Some(LinkTap::new(bond.peer, bond.peer_is_random, REPLAY_UNENCRYPTED)),
+        None if pairing_mouse => Some(LinkTap::unpaired(REPLAY_UNENCRYPTED)),
+        None => None,
+    }
+    .map(|tap| tap.for_slot(MOUSE));
+    #[cfg(feature = "pairing")]
+    if cfg.pairing.is_some() || cfg.pair_mouse {
+        if cfg.pair_mouse {
+            *shared.pairing.found.borrow_mut() = uefi_bt::adv::Candidates::mice();
+        }
         // The driver can show a passkey, and nothing else: a keyboard has
         // to take it as input (passkey entry). Legacy pairing only if the
         // build allows it.
@@ -821,7 +901,8 @@ fn start_driver(controller: Handle, agent: Handle) -> Result<(), Status> {
         // From a shell there is a console, and no boot to hold up.
         shared.pairing.go.set(cfg.from_shell);
         if pair::LEGACY {
-            warn!("built with insecure-legacy-pairing: a device in radio range can pair in the keyboard's place while pairing is offered");
+            let what = if cfg.pair_mouse { "mouse" } else { "keyboard" };
+            warn!("built with insecure-legacy-pairing: a device in radio range can pair in the {what}'s place while pairing is offered");
         }
     }
     let remembered = cfg.bond.as_ref().and_then(cache::load);
@@ -858,6 +939,28 @@ fn start_driver(controller: Handle, agent: Handle) -> Result<(), Status> {
     }
     .ok();
     let child_handle = child.handle;
+    // The mouse's pointer device: the parent's path with the mouse's node
+    // (the address zero until one is paired).
+    let pointer = mouse_tap.as_ref().and_then(|tap| {
+        let (peer, random) = tap.peer().unwrap_or(([0; 6], false));
+        match pointer::PointerChild::install(textin::bluetooth_le_path(&parent_path, peer, random)) {
+        Ok(mut pointer) => {
+            // SAFETY: as for the keyboard's child.
+            pointer.parent = unsafe {
+                boot::open_protocol::<UsbIo>(
+                    OpenProtocolParams { handle: controller, agent, controller: Some(pointer.handle) },
+                    OpenProtocolAttributes::ByChildController,
+                )
+            }
+            .ok();
+            Some(pointer)
+        }
+        Err(e) => {
+            error!("installing the mouse's pointer device failed ({e:?}): no mouse at this boot");
+            None
+        }
+        }
+    });
 
     // SAFETY: `tick` has the notify signature and uses no context.
     let timer = unsafe { boot::create_event(EventType::TIMER | EventType::NOTIFY_SIGNAL, Tpl::CALLBACK, Some(tick), None) }
@@ -871,6 +974,8 @@ fn start_driver(controller: Handle, agent: Handle) -> Result<(), Status> {
             future: Some(future),
             timer: Some(timer),
             child: Some(child),
+            mouse: pointer.as_ref().and(mouse_tap).map(|tap| MouseSide { tap, connected_ms: 0, reports: 0, bad: 0 }),
+            pointer,
             tap: match &cfg.bond {
                 Some(bond) => LinkTap::new(bond.peer, bond.peer_is_random, REPLAY_UNENCRYPTED),
                 None => LinkTap::unpaired(REPLAY_UNENCRYPTED),
@@ -914,6 +1019,11 @@ fn start_driver(controller: Handle, agent: Handle) -> Result<(), Status> {
     // ConSplitter (and ConPlatform) pick the keyboard up from here.
     let connected = boot::connect_controller(child_handle, &[], None, true);
     info!("console device {}: connect {:?}", path_text(child_handle), connected.map_err(|e| e.status()));
+    // ... and ConSplitter the mouse's pointer.
+    if let Some(handle) = STATE.with(|state| state.as_ref().and_then(|d| d.pointer.as_ref().map(|p| p.handle))) {
+        let connected = boot::connect_controller(handle, &[], None, true);
+        info!("pointer device {}: connect {:?}", path_text(handle), connected.map_err(|e| e.status()));
+    }
     // Armed only now, from inside the state: the first tick must find its
     // timer there to re-arm it.
     STATE.with(|state| {
@@ -1015,11 +1125,17 @@ unsafe extern "efiapi" fn stop(
             if let Some(mut child) = d.child.take() {
                 child.uninstall();
             }
+            if let Some(mut pointer) = d.pointer.take() {
+                pointer.uninstall();
+            }
             return;
         }
         d.shutdown(true);
         if let Some(mut child) = d.child.take() {
             child.uninstall();
+        }
+        if let Some(mut pointer) = d.pointer.take() {
+            pointer.uninstall();
         }
         if let Some(timer) = d.timer.take() {
             let _ = boot::close_event(timer);
@@ -1059,6 +1175,16 @@ unsafe extern "efiapi" fn tick(_event: Event, _context: Option<NonNull<c_void>>)
 }
 
 fn deliver(shared: &Shared, event: KeyEvent) {
+    // While a mouse is being paired, the keyboard answers the screen.
+    #[cfg(feature = "pairing")]
+    if shared.pairing.takes_keys() {
+        match event {
+            KeyEvent::Key { key, repeat: false, .. } => shared.pairing.key(key),
+            KeyEvent::Toggles(toggles) => shared.leds.set(Some(toggles.led_bits())),
+            _ => {}
+        }
+        return;
+    }
     match event {
         KeyEvent::Key { key, modifiers, toggles, repeat } => {
             let notified = textin::push(textin::key_data(key, modifiers, toggles), false);
@@ -1091,7 +1217,13 @@ impl Driver {
         // device the session picked has to be a pairing link from its
         // first event on.
         #[cfg(feature = "pairing")]
-        self.tap.set_candidate(self.shared.pairing.candidate.get());
+        {
+            let (candidate, for_mouse) = (self.shared.pairing.candidate.get(), self.shared.pairing.for_mouse());
+            self.tap.set_candidate(candidate.filter(|_| !for_mouse));
+            if let Some(m) = self.mouse.as_mut() {
+                m.tap.set_candidate(candidate.filter(|_| for_mouse));
+            }
+        }
         if let Err(why) = self.pump(now) {
             self.fail(&why);
             return;
@@ -1105,6 +1237,7 @@ impl Driver {
             }
         }
         self.replay(now);
+        self.replay_mouse();
         let polled = self.poll_session();
         // A refused command stops the host stack in this very poll.
         self.log_guard();
@@ -1196,6 +1329,7 @@ impl Driver {
                         continue;
                     }
                     self.tap_event(event, now);
+                    self.mouse_event(event, now);
                     // A connection the host stack has asked the controller
                     // to end is written off there: TrouBLE 0.8 stops
                     // altogether if an Encryption Change still comes for
@@ -1219,7 +1353,8 @@ impl Driver {
         }
         #[cfg(feature = "pairing")]
         self.release_held_acl();
-        if self.tap.conn().is_none() && now < self.next_idle_acl_ms {
+        let mouse_conn = self.mouse.as_ref().and_then(|m| m.tap.conn());
+        if self.tap.conn().is_none() && mouse_conn.is_none() && now < self.next_idle_acl_ms {
             return Ok(());
         }
         self.next_idle_acl_ms = now + IDLE_ACL_INTERVAL_MS;
@@ -1265,7 +1400,9 @@ impl Driver {
                             if self.hold_acl(packet) {
                                 continue;
                             }
-                            self.shared.answers.set(self.shared.answers.get().wrapping_add(1));
+                            let handle = packet.first_chunk::<2>().map(|h| u16::from_le_bytes(*h) & 0x0FFF);
+                            let answers = &self.shared.answers[if handle.is_some() && handle == mouse_conn { MOUSE } else { KEYBOARD }];
+                            answers.set(answers.get().wrapping_add(1));
                             self.inbox.push_acl(packet);
                         }
                     }
@@ -1296,7 +1433,7 @@ impl Driver {
             TapEvent::Connected { handle } => {
                 info!("keyboard connected (handle {handle:#06x})");
                 self.link = Link { connected_ms: now, keys_flowing: false, last_report_ms: now, stale_dropped: 0 };
-                self.shared.encrypted.set(None);
+                self.shared.encrypted[KEYBOARD].set(None);
                 self.ever_connected = true;
                 record::update(|r| {
                     r.connections += 1;
@@ -1319,7 +1456,7 @@ impl Driver {
                 if dropped > 0 {
                     warn!("dropped {dropped} key reports that arrived before the link was encrypted");
                 }
-                self.shared.encrypted.set(Some(handle));
+                self.shared.encrypted[KEYBOARD].set(Some(handle));
                 record::update(|r| {
                     r.encryption_v2.get_or_insert(v2);
                     r.pre_encryption_dropped += dropped;
@@ -1330,7 +1467,7 @@ impl Driver {
                 self.replay(now);
             }
             TapEvent::Untrusted { handle } => {
-                self.shared.encrypted.set(None);
+                self.shared.encrypted[KEYBOARD].set(None);
                 self.violation = Some(alloc::format!(
                     "the controller reports the keyboard link ({handle:#06x}) encrypted, but not after a start with the bonded key"
                 ));
@@ -1352,7 +1489,7 @@ impl Driver {
             TapEvent::PairingConnected { .. } | TapEvent::PairingEncrypted { .. } => {}
             TapEvent::EncryptionOff { .. } => {
                 info!("keyboard link no longer encrypted: key reports are dropped until it is again");
-                self.shared.encrypted.set(None);
+                self.shared.encrypted[KEYBOARD].set(None);
                 self.keyboard.release_all();
             }
             TapEvent::Disconnected { reason, dropped, .. } => {
@@ -1367,7 +1504,7 @@ impl Driver {
                 if dropped > 0 {
                     warn!("{dropped} key reports arrived on that connection before it was encrypted, and were dropped");
                 }
-                self.shared.encrypted.set(None);
+                self.shared.encrypted[KEYBOARD].set(None);
                 // (A write cut off by the disconnection would leave it set.)
                 self.shared.stale_until.set(0);
                 #[cfg(feature = "pairing")]
@@ -1413,7 +1550,10 @@ impl Driver {
                     "pairing: heard {} ({}): {}",
                     addr_text(&c.addr),
                     if c.random { "random" } else { "public" },
-                    c.name.as_deref().map_or_else(|| String::from("a keyboard in pairing mode"), |n| alloc::format!("\"{n}\""))
+                    c.name.as_deref().map_or_else(
+                        || alloc::format!("a {} in pairing mode", if found.mouse() { "mouse" } else { "keyboard" }),
+                        |n| alloc::format!("\"{n}\""),
+                    )
                 );
             }
         }
@@ -1423,7 +1563,7 @@ impl Driver {
         for report in uefi_bt::adv::reports(event) {
             p.heard.set(p.heard.get() + 1);
             let ad = uefi_bt::adv::parse_ad(report.data);
-            let Some(why) = uefi_bt::adv::why_not_pairable(&report, &ad, false) else { continue };
+            let Some(why) = uefi_bt::adv::why_not_pairable(&report, &ad, self.shared.pairing.found.borrow().mouse()) else { continue };
             if self.pairing.passed_over.len() < 8 && !self.pairing.passed_over.contains(&report.addr) {
                 self.pairing.passed_over.push(report.addr);
                 info!(
@@ -1489,7 +1629,7 @@ impl Driver {
             return;
         }
         // A Pairing Failed in either direction, for the session.
-        if p.failed.get().is_none() && self.tap.pairing() {
+        if p.failed.get().is_none() && (self.tap.pairing() || self.mouse.as_ref().is_some_and(|m| m.tap.pairing())) {
             let ours = self.guard.pairing_failed().map(|reason| (true, reason));
             p.failed.set(ours.or(self.smp_in.pairing_failed.map(|reason| (false, reason))));
         }
@@ -1501,7 +1641,7 @@ impl Driver {
         if config().is_some_and(|c| c.from_shell) {
             let stage = p.stage.borrow().clone();
             if stage != self.pairing.shown {
-                screen::line(&stage);
+                screen::line(&stage, p.for_mouse());
                 self.pairing.shown = stage;
             }
         }
@@ -1512,6 +1652,9 @@ impl Driver {
     /// encrypted after the pairing's key went to it (the tap's word).
     #[cfg(feature = "pairing")]
     fn accept_pairing(&mut self, new: pair::NewBond, now: u64) -> bool {
+        if new.mouse {
+            return self.accept_mouse_pairing(new);
+        }
         let shared = self.shared;
         if self.tap.conn() != Some(new.handle) || shared.pairing.link_encrypted.get() != Some(new.handle) {
             error!("pairing: the host stack reports a pairing on a link the controller didn't report encrypted with its key: refused");
@@ -1564,7 +1707,7 @@ impl Driver {
         shared.keyboard.set(Some((new.peer, new.peer_is_random)));
         shared.layout.set(None);
         cache::forget();
-        shared.encrypted.set(Some(new.handle));
+        shared.encrypted[KEYBOARD].set(Some(new.handle));
         shared.leds.set(Some(self.keyboard.toggles.led_bits()));
         self.link = Link { connected_ms: now, keys_flowing: false, last_report_ms: now, stale_dropped: 0 };
         self.ever_connected = true;
@@ -1580,7 +1723,63 @@ impl Driver {
         true
     }
 
+    /// The same for a mouse, on its own link: by Just Works (the user
+    /// confirmed it on the keyboard), or with a passkey if it took one.
+    #[cfg(feature = "pairing")]
+    fn accept_mouse_pairing(&mut self, new: pair::NewBond) -> bool {
+        let shared = self.shared;
+        let Some(m) = self.mouse.as_mut() else { return false };
+        if m.tap.conn() != Some(new.handle) || shared.pairing.link_encrypted.get() != Some(new.handle) {
+            error!("pairing: the host stack reports a pairing on a link the controller didn't report encrypted with its key: refused");
+            return false;
+        }
+        if !m.tap.accept_pairing(self.guard, BondKey::new(new.ediv, new.rand, new.ltk)) {
+            error!("pairing: the link isn't a pairing link the controller reported encrypted: refused");
+            return false;
+        }
+        let bond = ExportedBond {
+            peer: new.peer,
+            peer_is_random: new.peer_is_random,
+            adapter: self.adapter,
+            ltk: new.ltk,
+            // BlueZ's key types: legacy 0 (unauthenticated) and 1, P-256 2 and 3.
+            ltk_type: u8::from(new.secure_connections) * 2 + u8::from(new.authenticated),
+            enc_size: 16,
+            ediv: new.ediv,
+            rand: u64::from_le_bytes(new.rand),
+            mouse: true,
+        };
+        info!(
+            "paired with the mouse \"{}\" ({}, {}): {}",
+            new.name,
+            if new.authenticated { "by passkey" } else { "Just Works, confirmed on the keyboard" },
+            if new.secure_connections { "LE Secure Connections" } else { "LE legacy pairing" },
+            bond.summary()
+        );
+        if bondstore::store_paired(&bond) {
+            info!("the mouse's bond is stored in a variable the OS can't read; it is used from the next boot on");
+        } else {
+            error!("the mouse's bond couldn't be stored: it works at this boot only");
+        }
+        hand_off_bond(&bond, &mut self.pairing.rng);
+        shared.mouse.set(Some((new.peer, new.peer_is_random)));
+        shared.encrypted[MOUSE].set(Some(new.handle));
+        self.pairing.paired = true;
+        record::update(|r| {
+            r.pairing = Some("mouse paired");
+            true
+        });
+        true
+    }
+
     fn tap_notification(&mut self, n: &Notification<'_>, now: u64) {
+        if let Some(m) = self.mouse.as_mut().filter(|m| m.tap.conn() == Some(n.conn)) {
+            let layout = self.shared.mouse_layout.get();
+            if let (Verdict::Deliver, Some(layout)) = (m.tap.on_notification(n, layout.is_some()), layout) {
+                mouse_report(m, layout, n.attribute, n.value);
+            }
+            return;
+        }
         let layout = self.shared.layout.get();
         if let (Verdict::Deliver, Some(layout)) = (self.tap.on_notification(n, layout.is_some()), layout) {
             if n.attribute == layout.input {
@@ -1588,6 +1787,72 @@ impl Driver {
             } else {
                 self.other_report(n.attribute, n.value);
             }
+        }
+    }
+
+    /// The mouse's link, as the controller's events tell it.
+    fn mouse_event(&mut self, event: &[u8], now: u64) {
+        let Some(m) = self.mouse.as_mut() else { return };
+        let Some(change) = m.tap.on_event(event, self.guard) else { return };
+        let encrypted = &self.shared.encrypted[MOUSE];
+        match change {
+            TapEvent::Connected { handle } => {
+                info!("mouse connected (handle {handle:#06x})");
+                m.connected_ms = now;
+                encrypted.set(None);
+            }
+            TapEvent::Encrypted { handle, dropped, .. } => {
+                info!("mouse link encrypted with the bonded key");
+                if dropped > 0 {
+                    warn!("dropped {dropped} mouse reports that arrived before the link was encrypted");
+                }
+                encrypted.set(Some(handle));
+            }
+            TapEvent::Untrusted { handle } => {
+                encrypted.set(None);
+                self.violation = Some(alloc::format!(
+                    "the controller reports the mouse link ({handle:#06x}) encrypted, but not after a start with the bonded key"
+                ));
+            }
+            TapEvent::EncryptionOff { .. } => {
+                info!("mouse link no longer encrypted: its reports are dropped until it is again");
+                encrypted.set(None);
+                pointer::POINTER.with(pointer::Pointer::release);
+            }
+            TapEvent::Disconnected { reason, .. } => {
+                info!(
+                    "mouse disconnected (reason {reason:#04x}) after {} reports, {} s after it connected",
+                    m.reports,
+                    now.saturating_sub(m.connected_ms) / 1000
+                );
+                encrypted.set(None);
+                pointer::POINTER.with(pointer::Pointer::release);
+            }
+            #[cfg(feature = "pairing")]
+            TapEvent::PairingConnected { handle } => {
+                info!("pairing: connected to the mouse (handle {handle:#06x}); pairing packets pass on this link");
+                self.shared.pairing.link_encrypted.set(None);
+                self.shared.pairing.failed.set(None);
+                self.smp_in.new_pairing();
+            }
+            #[cfg(feature = "pairing")]
+            TapEvent::PairingEncrypted { handle, .. } => {
+                info!("pairing: mouse link encrypted with the pairing's key; no reports from it until the pairing is accepted");
+                self.shared.pairing.link_encrypted.set(Some(handle));
+            }
+            #[cfg(not(feature = "pairing"))]
+            TapEvent::PairingConnected { .. } | TapEvent::PairingEncrypted { .. } => {}
+            // (The keyboard's tap logs failed connection attempts.)
+            TapEvent::ConnectFailed { .. } => {}
+        }
+    }
+
+    /// The mouse's reports that came before its layout was known.
+    fn replay_mouse(&mut self) {
+        let (Some(layout), Some(m)) = (self.shared.mouse_layout.get(), self.mouse.as_mut()) else { return };
+        let Some(replay) = m.tap.take_replay(true) else { return };
+        for (attribute, value) in replay.reports {
+            mouse_report(m, layout, attribute, &value);
         }
     }
 
@@ -1768,6 +2033,7 @@ impl Driver {
             let _ = boot::set_timer(timer, TimerTrigger::Cancel);
         }
         self.keyboard.release_all();
+        pointer::POINTER.with(pointer::Pointer::release);
         // No encryption can be started with the bonded key after this.
         self.guard.wipe();
         let smp = self.smp_in.dropped + self.guard.smp_dropped();
@@ -1783,6 +2049,12 @@ impl Driver {
             info!("disconnecting the keyboard (handle {handle:#06x})");
             let [lo, hi] = handle.to_le_bytes();
             // HCI_Disconnect, reason 0x15: remote device terminated (power off).
+            let _ = hci.send_command(&[0x06, 0x04, 0x03, lo, hi, 0x15]);
+            let _ = hci.drain(50, 500);
+        }
+        if let Some(handle) = self.mouse.as_ref().and_then(|m| m.tap.conn()) {
+            info!("disconnecting the mouse (handle {handle:#06x})");
+            let [lo, hi] = handle.to_le_bytes();
             let _ = hci.send_command(&[0x06, 0x04, 0x03, lo, hi, 0x15]);
             let _ = hci.drain(50, 500);
         }
@@ -1805,6 +2077,26 @@ impl Driver {
             info!("the host stack's memory was wiped (it held the pairing's keys)");
         }
     }
+}
+
+/// One report from the mouse: its input report goes to the pointer; the
+/// others it has (vendor reports, say) are ignored.
+fn mouse_report(m: &mut MouseSide, layout: session::MouseLayout, attribute: u16, value: &[u8]) {
+    if attribute != layout.input {
+        return;
+    }
+    let Some(p) = layout.report.decode(value) else {
+        if m.bad == 0 {
+            warn!("mouse report of {} bytes doesn't match its layout", value.len());
+        }
+        m.bad += 1;
+        return;
+    };
+    m.reports += 1;
+    if m.reports == 1 {
+        info!("first mouse report decoded");
+    }
+    pointer::POINTER.with(|pointer| pointer.add(&p));
 }
 
 // ---------------------------------------------------------------------------
@@ -1830,7 +2122,7 @@ fn watch_lifecycle() {
     let _ = unsafe { boot::create_event(EventType::SIGNAL_EXIT_BOOT_SERVICES, Tpl::NOTIFY, Some(exit_boot_services), None) };
     register_reset_notify();
     #[cfg(feature = "pairing")]
-    if config().is_some_and(|c| c.pairing.is_some() && !c.from_shell) {
+    if config().is_some_and(|c| (c.pairing.is_some() || c.pair_mouse) && !c.from_shell) {
         // SAFETY: a notify function with the right signature, no context.
         let ready = unsafe { boot::create_event_ex(EventType::NOTIFY_SIGNAL, Tpl::CALLBACK, Some(ready_to_boot), None, Some(&READY_TO_BOOT)) };
         if ready.is_err() {
@@ -1864,7 +2156,12 @@ unsafe extern "efiapi" fn ready_to_boot(_event: Event, _context: Option<NonNull<
 fn hold_for_pairing() {
     use pair::Stage;
     let Some(cfg) = config() else { return };
-    let Some(why) = cfg.pairing else { return };
+    let why = match cfg.pairing {
+        Some(why) => why,
+        None if cfg.pair_mouse => screen::Why::Mouse,
+        None => return,
+    };
+    let what = if why == screen::Why::Mouse { "mouse" } else { "keyboard" };
     let Some(shared) = STATE.with(|state| state.as_ref().filter(|d| !d.dead).map(|d| d.shared)) else {
         info!("pairing: no controller was started, so there is nothing to wait for");
         return;
@@ -1886,7 +2183,7 @@ fn hold_for_pairing() {
         }
     }
     let started = clock::now_ms();
-    info!("pairing: the boot waits up to {} s for a keyboard in pairing mode", cfg.pair_wait_ms / 1000);
+    info!("pairing: the boot waits up to {} s for a {what} in pairing mode", cfg.pair_wait_ms / 1000);
     p.go.set(true);
     let mut deadline = started + cfg.pair_wait_ms;
     let mut drawn: Option<Stage> = None;
@@ -1928,7 +2225,7 @@ fn hold_for_pairing() {
                 Some(_) => {}
             }
         } else if now >= deadline {
-            info!("pairing: no keyboard was paired in time");
+            info!("pairing: no {what} was paired in time");
             p.end();
         } else if screen::key_pressed() {
             info!("pairing: a key on another keyboard ended the wait");

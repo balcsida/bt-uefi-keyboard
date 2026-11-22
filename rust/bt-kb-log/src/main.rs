@@ -10,6 +10,11 @@
 //! format, as Linux's `binary_bios_measurements`) to FILE on this volume
 //! (a shell-style `fs0:` in front is ignored), for `scripts/eventlog.py`.
 //!
+//! `btlog -pointer SECONDS` shows what the console's pointer reports for
+//! that long: the firmware's console splitter merges every pointer device
+//! (a Bluetooth mouse, through bt-kb-dxe) into it, and scales what each
+//! reports to its own units, 65536 counts a millimetre.
+//!
 //! The variables can be written by any OS, so only printable ASCII is
 //! shown; anything else becomes `?`.
 
@@ -20,7 +25,9 @@ extern crate alloc;
 
 use alloc::string::String;
 
+use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams};
 use uefi::prelude::*;
+use uefi::proto::console::pointer::Pointer;
 use uefi::runtime::{self, VariableVendor};
 use uefi::{cstr16, guid, println, CStr16};
 use uefi_bt::eventlog::{self, pcr_list};
@@ -120,16 +127,62 @@ fn unseal_test() -> Status {
     if refused == 2 { Status::SUCCESS } else { Status::SECURITY_VIOLATION }
 }
 
+/// The console's pointer, read every 10 ms for `seconds`.
+fn pointer(seconds: &str) -> Status {
+    let Ok(seconds) = seconds.parse::<u32>() else {
+        println!("usage: btlog -pointer SECONDS");
+        return Status::INVALID_PARAMETER;
+    };
+    // SAFETY: the system table, while boot services run.
+    let handle = uefi::table::system_table_raw().and_then(|st| unsafe { Handle::from_ptr(st.as_ref().stdin_handle) });
+    let Some(handle) = handle else {
+        println!("There is no console input.");
+        return Status::NOT_FOUND;
+    };
+    // SAFETY: only used for the length of this call.
+    let opened = unsafe {
+        boot::open_protocol::<Pointer>(
+            OpenProtocolParams { handle, agent: boot::image_handle(), controller: None },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    };
+    let mut pointer = match opened {
+        Ok(pointer) => pointer,
+        Err(e) => {
+            println!("The console has no pointer: {:?}", e.status());
+            return e.status();
+        }
+    };
+    let (mut reports, mut x, mut y, mut z) = (0u32, 0i64, 0i64, 0i64);
+    let (mut left, mut right, mut held) = (0u32, 0u32, (false, false));
+    for _ in 0..seconds.saturating_mul(100) {
+        if let Ok(Some(s)) = pointer.read_state() {
+            reports += 1;
+            x += i64::from(s.relative_movement_x);
+            y += i64::from(s.relative_movement_y);
+            z += i64::from(s.relative_movement_z);
+            let now = (bool::from(s.left_button), bool::from(s.right_button));
+            left += u32::from(now.0 && !held.0);
+            right += u32::from(now.1 && !held.1);
+            held = now;
+        }
+        boot::stall(core::time::Duration::from_millis(10));
+    }
+    println!("pointer: {reports} reports in {seconds} s: x {x:+}, y {y:+}, z {z:+}; left button pressed {left} times, right {right}");
+    Status::SUCCESS
+}
+
 #[entry]
 fn main() -> Status {
     let args = app::args();
     match args.iter().map(String::as_str).collect::<alloc::vec::Vec<_>>().as_slice() {
         [] => {}
         ["-eventlog", file] => return tpm(Some(file)),
+        ["-pointer", seconds] => return pointer(seconds),
         #[cfg(feature = "unseal-test")]
         ["-unseal-test"] => return unseal_test(),
         _ => {
-            println!("usage: btlog [-eventlog FILE]");
+            println!("usage: btlog [-eventlog FILE | -pointer SECONDS]");
             return Status::INVALID_PARAMETER;
         }
     }
