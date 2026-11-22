@@ -91,8 +91,12 @@ fromhex () { python3 -I -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(""
 
 # The bond, and whether the driver build trusts it.
 if [ -z "$bond" ]; then
-  bonds=("$ROOT"/qemu/keys/*.bond)
-  [ -f "${bonds[0]}" ] && [ "${#bonds[@]}" = 1 ] || die "need exactly one bond in qemu/keys/ (sudo scripts/export-bond.sh), or --bond FILE"
+  # The keyboard's: a mouse's bond (kind=mouse) isn't sealed.
+  bonds=()
+  for f in "$ROOT"/qemu/keys/*.bond; do
+    [ -f "$f" ] && ! grep -qx 'kind=mouse' "$f" && bonds+=("$f")
+  done
+  [ "${#bonds[@]}" = 1 ] || die "need exactly one keyboard bond in qemu/keys/ (sudo scripts/export-bond.sh), or --bond FILE"
   bond="${bonds[0]}"
 fi
 [ -r "$bond" ] || die "can't read $bond"

@@ -1,4 +1,5 @@
-# Give the bond bt-kb-dxe made by pairing in firmware to BlueZ, before
+# Give the bonds bt-kb-dxe made by pairing in firmware (the keyboard's in
+# BtKbHandOff, a mouse's in BtKbMouseHandOff) to BlueZ, before
 # bluetoothd starts (README, Pairing in firmware). The keyboard holds one
 # key per host, so the OS has to use the driver's bond and must not pair
 # again. The driver hands it over at every boot, encrypted to the key in
@@ -15,16 +16,20 @@
 #   sudo systemctl daemon-reload && sudo systemctl enable bt-kb-handoff.service
 
 [Unit]
-Description=Take over the Bluetooth keyboard bond made by bt-kb-dxe
+Description=Take over the Bluetooth keyboard and mouse bonds made by bt-kb-dxe
 Documentation=file://@REPO@/README.md
 ConditionPathExists=/etc/bt-kb/handoff.key
-ConditionPathExists=/sys/firmware/efi/efivars/BtKbHandOff-5223227b-ac96-454e-9bca-f15199748a3c
+# Either hand-off (|: at least one of these).
+ConditionPathExists=|/sys/firmware/efi/efivars/BtKbHandOff-5223227b-ac96-454e-9bca-f15199748a3c
+ConditionPathExists=|/sys/firmware/efi/efivars/BtKbMouseHandOff-5223227b-ac96-454e-9bca-f15199748a3c
 RequiresMountsFor=/var/lib/bluetooth @REPO@
 Before=bluetooth.service
 
 [Service]
 Type=oneshot
+# Each is a no-op without its hand-off.
 ExecStart=/usr/bin/python3 -I @REPO@/scripts/bond-handoff.py import /etc/bt-kb/handoff.key
+ExecStart=/usr/bin/python3 -I @REPO@/scripts/bond-handoff.py import --mouse /etc/bt-kb/handoff.key
 
 [Install]
 WantedBy=bluetooth.service multi-user.target

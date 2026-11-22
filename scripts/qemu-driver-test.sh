@@ -105,6 +105,17 @@
 #  27. keyboard layouts (bt-kb-dxe.layout): with hu, the keys at the US
 #      positions of y and z, AltGr+V and Shift+3 type z, y, @ and +; a name
 #      the build doesn't have types US, with a warning.
+#  28. a mouse (bt-emu --mouse-bond), from its bond file: it connects while
+#      the keyboard is connected, each link with its own key, and what it
+#      sends reaches the console's pointer (btlog -pointer), the keyboard
+#      typing all the while. At the next boot its bond comes from NVRAM.
+#  29. a mouse paired in firmware (bt-kb-dxe.pairmouse), with the keyboard
+#      bonded: the boot waits; the keyboard's keys answer the screen and go
+#      nowhere else; Enter on it pairs the mouse it names (Just Works);
+#      the mouse's reports then reach the pointer. At the next boot the
+#      bond is the one paired in firmware, handed to the OS again, and
+#      scripts/bond-handoff.py --mouse opens it: the mouse's key, and in a
+#      BlueZ key store a mouse.
 # The driver's log (QEMU debug console, port 0x402) is shown after each run.
 # ONLY="1 3" runs just those cases.
 #
@@ -120,10 +131,12 @@ mkdir -p "$work"
 # (write_test_bond), into its own target directory: the production build
 # in rust/target/ trusts the real bonds and nothing else.
 write_test_bond "$work/test.bond"
+write_test_mouse_bond "$work/mouse.bond"
 export PATH="$HOME/.cargo/bin:$PATH"
 test_digest="$(python3 -I "$ROOT/scripts/bond-digest.py" "$work/test.bond")"
+mouse_digest="$(python3 -I "$ROOT/scripts/bond-digest.py" "$work/mouse.bond")"
 # btlog gets -unseal-test here (case 12), and only here.
-(cd "$ROOT/rust" && BT_KB_FIRMWARE="$FW_BIN" BT_KB_BOND_DIGESTS="$test_digest" \
+(cd "$ROOT/rust" && BT_KB_FIRMWARE="$FW_BIN" BT_KB_BOND_DIGESTS="$test_digest $mouse_digest" \
   cargo build --quiet --release --target x86_64-unknown-uefi --target-dir "$ROOT/rust/target/offline-test" \
   -p bt-kb-dxe -p bt-kb-log -p ebs-test -p bt-le-scan --features bt-kb-log/unseal-test) || { echo "building the test driver failed" >&2; exit 1; }
 RUST_EFI_DIR="$ROOT/rust/target/offline-test/x86_64-unknown-uefi/release"
@@ -164,14 +177,16 @@ fi
 # run, with the test bond as what the keyboard remembers. Its log is
 # DIR/emu.log. Sets emu_sock (for QEMU's chardev) and emu_pid.
 # EMU_STATE=FILE: where the keyboard keeps its bond from one run to the
-# next (a pairing made in one boot is there at the next).
+# next (a pairing made in one boot is there at the next). EMU_MOUSE=FILE:
+# a mouse too, with the bond in FILE (EMU_MOUSE_STATE: as EMU_STATE).
 emu_start () {
   local i
   emu_sock="$1/emu.sock"
   # A Unix socket's path can't be much longer than 100 bytes.
   [ "${#emu_sock}" -lt 100 ] || emu_sock="$(mktemp -u /tmp/bt-emu.XXXXXX)"
   rm -f "$emu_sock"
-  "$EMU" --socket "$emu_sock" --bond "$work/test.bond" ${EMU_STATE:+--state "$EMU_STATE"} --script "$2" --screen "$1/serial.log" \
+  "$EMU" --socket "$emu_sock" --bond "$work/test.bond" ${EMU_STATE:+--state "$EMU_STATE"} \
+    ${EMU_MOUSE:+--mouse-bond "$EMU_MOUSE"} ${EMU_MOUSE_STATE:+--mouse-state "$EMU_MOUSE_STATE"} --script "$2" --screen "$1/serial.log" \
     --log "$1/emu.log" --quiet --timeout 170 &
   emu_pid=$!
   for i in $(seq 1 50); do
@@ -1721,4 +1736,154 @@ k="$work/layout-xx"
 check "b. a layout the build doesn't have: US (Right Alt does nothing to V), with a warning" \
   "grep -qF 'FS0:\\> echo yzv#' $k/shell.txt && grep -q 'bt-kb-dxe.layout names a layout this build doesn.t have' $k/driver.log"
 emu_verdict layout-xx
+fi
+
+if want 28; then
+echo
+echo "##### 28. a mouse: the console's pointer"
+emu_esp mouse
+cp "$work/mouse.bond" "$work/mouse/esp/"
+cp "$(img "$RUST_EFI_DIR/bt-kb-log.efi")" "$work/mouse/esp/btlog.efi"
+# The keyboard starts btlog; the mouse moves 10 right and 5 up with the
+# left button down, lets go, and turns the wheel one notch, while it runs.
+cat > "$work/mouse/emu.script" <<'EOF'
+set idle off
+wait initiating 30000
+sleep 200
+type btlog.efi -pointer 12{enter}
+wait encrypted 10000
+wait sent 20000
+device mouse
+move 10 -5 1
+move 0 0
+move 0 0 0 -1
+wait encrypted 10000
+wait sent 20000
+sleep 13000
+device keyboard
+type reset -s{enter}
+wait sent 5000
+EOF
+EMU_MOUSE="$work/mouse.bond" EMU_SCRIPT="$work/mouse/emu.script" run_qemu mouse
+shell_after_load mouse
+m="$work/mouse"
+check "a. both bonds imported from their files, and the files deleted" \
+  "grep -q 'test.bond overwritten and deleted' $m/driver.log && grep -q 'mouse.bond overwritten and deleted' $m/driver.log && ! grep -qi 'bond' < <(mdir -i $m/esp.img -b ::/ 2>/dev/null)"
+check "b. the keyboard and the mouse each encrypted with their own bond" \
+  "grep -q 'keyboard link encrypted with the bonded key' $m/driver.log && grep -q 'mouse link encrypted with the bonded key' $m/driver.log"
+# (A bonded mouse keeps its notifications on for this host, as the
+# keyboard does: nothing to write.)
+check "c. the mouse's input report found, and its reports decoded" \
+  "grep -q 'mouse input report at 0x0016' $m/driver.log && grep -q 'first mouse report decoded' $m/driver.log"
+# The console splitter counts 65536 a millimetre, the mouse 8.
+check "d. the console's pointer: 10 right, 5 up, one click, one notch" \
+  "grep -q 'pointer: [0-9]* reports in 12 s: x +81920, y -40960, z -8192; left button pressed 1 times, right 0' $m/shell.txt"
+check "e. the mouse's bond is never a keyboard's (BtKbMouseBond)" "grep -q 'mouse: .*(imported from the ESP)' $m/driver.log"
+emu_verdict mouse
+for f in driver.log emu.log shell.txt; do cp "$m/$f" "$m/1.$f"; done
+rm -f "$m/esp/test.bond" "$m/esp/mouse.bond"
+printf '%s\r\n' '@echo -off' 'fs0:' 'echo "=== load"' 'load bt-kb-dxe.efi' 'echo "=== loaded"' 'btlog.efi -pointer 10' 'reset -s' > "$m/esp/startup.nsh"
+cat > "$m/emu.script" <<'EOF'
+set idle off
+device mouse
+wait initiating 30000
+sleep 200
+move -3 4 2
+move 0 0
+wait encrypted 10000
+wait sent 20000
+EOF
+KEEP_VARS=1 EMU_MOUSE="$work/mouse.bond" EMU_SCRIPT="$m/emu.script" run_qemu mouse
+shell_after_load mouse
+check "f. next boot: the mouse's bond from NVRAM, and the right button" \
+  "grep -q 'mouse: .*(stored)' $m/driver.log && grep -q 'pointer: [0-9]* reports in 10 s: x -24576, y +32768, z +0; left button pressed 0 times, right 1' $m/shell.txt"
+emu_verdict mouse
+fi
+
+if want 29; then
+echo
+echo "##### 29. pairing a mouse in firmware, confirmed on the keyboard"
+pair_esp pair-mouse "$LEGACY_DRIVER"
+q="$work/pair-mouse"
+fake_bond "$q/esp"
+: > "$q/esp/bt-kb-dxe.pairmouse"
+cp "$(img "$RUST_EFI_DIR/bt-kb-log.efi")" "$q/esp/btlog.efi"
+rm -f "$q/mouse.state"
+# The keyboard is woken with a key (which must go nowhere); once the mouse
+# in pairing mode is on the screen, Enter on the keyboard pairs it.
+cat > "$q/emu.script" <<'EOF'
+set idle off
+expect bonded = 1
+wait-screen 40000 A Bluetooth mouse is to be paired
+sleep 300
+type x
+wait encrypted 10000
+device mouse
+pairing-mode
+device keyboard
+wait-screen 30000 Enter on the keyboard pairs it
+type {enter}
+device mouse
+wait pairings >= 1 20000
+device keyboard
+wait-screen 30000 === shell reached
+sleep 500
+type btlog.efi -pointer 8{enter}
+wait sent 5000
+device mouse
+move 7 0 1
+move 0 0
+wait sent 20000
+sleep 9000
+device keyboard
+type reset -s{enter}
+wait sent 5000
+EOF
+EMU_MOUSE_STATE="$q/mouse.state" pair_boot pair-mouse
+show_screen pair-mouse
+clean_log "$q/serial.log" | sed -n '/^=== shell reached/,$p' > "$q/shell.txt"
+check "a. the marker asked for a mouse pairing, and the screen said so" \
+  "grep -q 'bt-kb-dxe.pairmouse asked for a mouse pairing' $q/driver.log && grep -q 'A Bluetooth mouse is to be paired' $q/screen.txt"
+check "b. the mouse was named on the screen, confirmed with Enter, paired by Just Works" \
+  "grep -q 'Found the mouse \"Emulated Mouse\"' $q/screen.txt && grep -q 'the user confirmed the mouse on the keyboard' $q/driver.log && grep -q 'paired with the mouse \"Emulated Mouse\" (Just Works, confirmed on the keyboard' $q/driver.log"
+check "c. its bond kept where the OS can't read it, and handed to the OS" \
+  "grep -q 'the mouse.s bond is stored in a variable the OS can.t read' $q/driver.log && grep -q 'handed to the OS, encrypted to the build.s hand-off key (BtKbMouseHandOff' $q/driver.log"
+check "d. the keyboard's key during the offer went nowhere; the mouse's reports reach the pointer" \
+  "grep -q 'turning mouse report notifications on' $q/driver.log && grep -qF 'FS0:\\> btlog.efi -pointer 8' $q/shell.txt && grep -q 'pointer: [0-9]* reports in 8 s: x +57344, y +0, z +0; left button pressed 1 times, right 0' $q/shell.txt"
+emu_verdict pair-mouse
+# The next boot: the driver deleted the bond file (imported) and the
+# marker; mirror that. The shell saves the mouse's hand-off as an OS would
+# find it, then reads the pointer while the mouse moves.
+cp "$q/driver.log" "$q/1.driver.log"
+rm -f "$q/esp/test.bond" "$q/esp/bt-kb-dxe.pairmouse"
+printf '%s\r\n' '@echo -off' 'fs0:' "dmpstore BtKbMouseHandOff -guid $DIAG_GUID -s mhandoff.bin" "dmpstore BtKbMousePaired -guid $DIAG_GUID" \
+  'echo "=== shell reached"' 'btlog.efi -pointer 8' 'reset -s' > "$q/esp/startup.nsh"
+cat > "$q/emu.script" <<'EOF'
+set idle off
+device mouse
+expect bonded = 1
+wait-screen 40000 === shell reached
+move 0 -9 0 2
+wait sent 20000
+EOF
+EMU_MOUSE_STATE="$q/mouse.state" pair_boot pair-mouse
+clean_log "$q/serial.log" | sed -n '/^=== shell reached/,$p' > "$q/shell.txt"
+check "e. next boot: no offer; the bond paired in firmware, handed over again; the mouse works" \
+  "! grep -q 'the boot waits' $q/driver.log && grep -q 'mouse: .*(paired in firmware)' $q/driver.log && grep -q 'BtKbMouseHandOff, 147 bytes' $q/driver.log && grep -q \"Variable NV+BS '.*:BtKbMousePaired'\" $q/serial.txt && grep -q 'pointer: [0-9]* reports in 8 s: x +0, y -73728, z +16384' $q/shell.txt"
+emu_verdict pair-mouse
+rm -rf "$q/os"
+mkdir -p "$q/os/bluez/02:00:00:00:00:02"
+mcopy -o -i "$q/esp.img" ::/mhandoff.bin "$q/os/mhandoff.bin" 2>/dev/null || true
+python3 -I "$ROOT/scripts/bond-handoff.py" open "$HANDOFF_KEY" --mouse --var "$q/os/mhandoff.bin" --out "$q/os/mouse.bond" > /dev/null 2>&1 || true
+python3 -I "$ROOT/scripts/bond-handoff.py" import "$HANDOFF_KEY" --mouse --var "$q/os/mhandoff.bin" --bluez "$q/os/bluez" > /dev/null 2>&1 || true
+check "f. the OS side opens it: the mouse's key, kind=mouse, unauthenticated; BlueZ gets a mouse" "python3 -I - '$q/os/mouse.bond' '$q/mouse.state' '$q/os/bluez/02:00:00:00:00:02/C0:00:00:00:00:03/info' <<'PY'
+import sys
+bond = dict(l.strip().split('=', 1) for l in open(sys.argv[1]) if '=' in l)
+ediv, rand, ltk = open(sys.argv[2]).read().split()
+info = open(sys.argv[3]).read()
+ok = (bond['ltk'].lower() == ltk and int(bond['ediv']) == int(ediv, 16) and int(bond['rand']) == int.from_bytes(bytes.fromhex(rand), 'little')
+      and bond['peer'] == 'C0:00:00:00:00:03' and bond['kind'] == 'mouse' and bond['ltk_type'] == '0'
+      and 'Appearance=0x03c2' in info and 'Authenticated=0' in info)
+sys.exit(0 if ok else 1)
+PY"
 fi

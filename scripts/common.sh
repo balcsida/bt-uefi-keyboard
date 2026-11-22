@@ -371,3 +371,8 @@ write_test_bond () {
   printf 'peer=C0:00:00:00:00:01\npeer_type=static\nadapter=02:00:00:00:00:02\nltk=7E57B0ED7E57B0ED7E57B0ED7E57B0ED\nltk_type=1\nenc_size=16\nediv=4660\nrand=1311768467463790320\nirk=\n' > "$1"
 }
 
+# The throwaway bond of the emulated mouse (bt-emu --mouse-bond).
+write_test_mouse_bond () {
+  printf 'peer=C0:00:00:00:00:03\npeer_type=static\nadapter=02:00:00:00:00:02\nltk=3E57B0ED3E57B0ED3E57B0ED3E57B0ED\nltk_type=1\nenc_size=16\nediv=8738\nrand=2623536934927580640\nirk=\nkind=mouse\n' > "$1"
+}
+

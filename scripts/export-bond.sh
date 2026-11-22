@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
-# Export the BlueZ bond of the Bluetooth keyboard for the UEFI test apps.
+# Export the BlueZ bond of the Bluetooth keyboard (or mouse) for the UEFI
+# driver and the test apps.
 #
 #   sudo scripts/export-bond.sh [ADDRESS]
+#
+# A device BlueZ knows as a mouse (appearance 0x03C2) gets kind=mouse in
+# the file, and the driver build pins it as a mouse's; KIND=mouse or
+# KIND=keyboard says so for a device that doesn't tell.
 #
 # ADDRESS is the keyboard's Bluetooth address. It defaults to KEYBOARD_ADDR
 # in private/local.env (not in git: see private/README.md); with neither,
@@ -69,6 +74,17 @@ enc_size="$(ini LongTermKey EncSize)"
 ediv="$(ini LongTermKey EDiv)"
 rand="$(ini LongTermKey Rand)"
 irk="$(ini IdentityResolvingKey Key)"
+device_kind="${KIND:-}"
+if [ -z "$device_kind" ]; then
+  case "$(ini General Appearance | tr 'A-F' 'a-f')" in
+    0x03c2) device_kind=mouse ;;
+    *) device_kind=keyboard ;;
+  esac
+fi
+case "$device_kind" in
+  keyboard | mouse) ;;
+  *) echo "KIND is keyboard or mouse, not '$device_kind'" >&2; exit 2 ;;
+esac
 group="$(id -gn "$owner")"
 
 dir="${KEYS_DIR:-$root/qemu/keys}"
@@ -87,6 +103,7 @@ enc_size=$enc_size
 ediv=$ediv
 rand=$rand
 irk=$irk
+kind=$device_kind
 EOF
 chown "$owner:$group" "$out"
 chmod 600 "$out"
@@ -104,7 +121,7 @@ if [ "$ediv" = 0 ] && [ "$rand" = 0 ]; then
 else
   ediv_rand="set: a legacy-pairing key (TrouBLE needs its legacy-pairing feature)"
 fi
-echo "Exported the bond for $peer (adapter $adapter) to $out"
+echo "Exported the bond for $peer (adapter $adapter), a $device_kind, to $out"
 echo "  long-term key: ${#ltk} hex digits, $kind, encryption key size $enc_size"
 echo "  EDIV/Rand: $ediv_rand"
 echo "  identity resolving key: $([ -n "$irk" ] && echo present || echo none)"

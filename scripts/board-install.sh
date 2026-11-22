@@ -17,12 +17,17 @@
 #   - (a driver built to pair in firmware, BT_KB_FEATURES=pairing, needs no
 #     bond: with none in qemu/keys/, none is installed, and the driver
 #     offers pairing at boot. --pair asks an installed one for a new
-#     pairing at the next boot: it leaves bt-kb-dxe.pair next to it.)
+#     pairing at the next boot: it leaves bt-kb-dxe.pair next to it.
+#     --pair-mouse asks it to pair a mouse, confirmed with Enter on the
+#     keyboard: bt-kb-dxe.pairmouse.)
 #   - the keyboard's bond from qemu/keys/ (sudo scripts/export-bond.sh). It
 #     holds the keyboard's link key, so it only stays until the next boot:
 #     the driver copies it into a variable the OS can't read (BtKbBond, no
 #     RUNTIME_ACCESS) and deletes the file. The driver build must trust the
 #     bond (scripts/build-rust.sh pins the digests of qemu/keys/*.bond).
+#   - a mouse's bond from qemu/keys/ too, if there is one (a file with
+#     kind=mouse: export-bond.sh writes that for a device BlueZ knows as a
+#     mouse). The same way, into BtKbMouseBond; it is never sealed.
 #
 # Removing takes two steps, since the OS can't delete a variable without
 # RUNTIME_ACCESS: the first --remove deletes any bond file and leaves
@@ -80,9 +85,10 @@ for arg in "$@"; do
     --dry-run) dry=1 ;;
     --remove) mode=remove ;;
     --pair) mode=pair ;;
+    --pair-mouse) mode=pair-mouse ;;
     --layout) mode=layout ;;
     --force) force=1 ;;
-    *) echo "usage: $0 [--dry-run] [--pair | --layout NAME | --remove [--force]]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--dry-run] [--pair | --pair-mouse | --layout NAME | --remove [--force]]" >&2; exit 2 ;;
   esac
 done
 if [ "$mode" = layout ] && [ -z "$layout" ]; then
@@ -171,7 +177,7 @@ if [ "$mode" = remove ]; then
   [ -e "$marker" ] && run rm -f "$marker"
   "$ROOT/scripts/board-diag.sh" --remove ${dry:+--dry-run}
   remove_entries
-  for f in bt-kb-dxe.efi btlog.efi bt-kb-dxe.sealed bt-kb-dxe.pair bt-kb-dxe.layout "$FW_NAME"; do
+  for f in bt-kb-dxe.efi btlog.efi bt-kb-dxe.sealed bt-kb-dxe.pair bt-kb-dxe.pairmouse bt-kb-dxe.layout "$FW_NAME"; do
     [ -e "$DEST/$f" ] && run rm -f "$DEST/$f"
   done
   for f in "$DEST"/*.bond; do
@@ -276,7 +282,7 @@ if [ "$mode" = layout ]; then
   exit 0
 fi
 
-if [ "$mode" = pair ]; then
+if [ "$mode" = pair ] || [ "$mode" = pair-mouse ]; then
   # Ask the installed driver for a new pairing at the next boot. The bond
   # it has stays in use until a keyboard has been paired.
   if [ -z "$pairs" ]; then
@@ -286,6 +292,13 @@ if [ "$mode" = pair ]; then
   if ! cmp -s "$DRIVER" "$DEST/bt-kb-dxe.efi"; then
     echo "The installed driver isn't this build (or none is installed). Install first: sudo $0" >&2
     exit 1
+  fi
+  # (Before the seal's check: a mouse's bond is never sealed.)
+  if [ "$mode" = pair-mouse ]; then
+    run touch "$DEST/bt-kb-dxe.pairmouse"
+    echo "At the next boot the PC waits for a mouse in pairing mode, once the keyboard is connected (press a key on it)."
+    echo "It names the mouse it found: Enter on the keyboard pairs it, Esc doesn't. That replaces any mouse it has."
+    exit 0
   fi
   if grep -qx 'fallback=no' "$DEST/bt-kb-dxe.sealed" 2>/dev/null; then
     echo "The bond is sealed to the TPM without a fallback copy (fallback=no), and a bond paired in firmware" >&2
@@ -298,20 +311,30 @@ if [ "$mode" = pair ]; then
   exit 0
 fi
 
-bonds=("$ROOT"/qemu/keys/*.bond)
-if [ ! -f "${bonds[0]}" ] && [ -n "$pairs" ]; then
-  echo "No exported bond in qemu/keys/: installing without one. The driver pairs in firmware."
-  bonds=()
-elif [ ! -f "${bonds[0]}" ] || [ "${#bonds[@]}" -ne 1 ]; then
-  echo "Need exactly one exported bond in qemu/keys/ (sudo scripts/export-bond.sh)." >&2
+bonds=()
+mouse_bonds=()
+for f in "$ROOT"/qemu/keys/*.bond; do
+  [ -f "$f" ] || continue
+  if grep -qx 'kind=mouse' "$f"; then mouse_bonds+=("$f"); else bonds+=("$f"); fi
+done
+if [ "${#bonds[@]}" -eq 0 ] && [ -n "$pairs" ]; then
+  echo "No exported keyboard bond in qemu/keys/: installing without one. The driver pairs in firmware."
+elif [ "${#bonds[@]}" -ne 1 ]; then
+  echo "Need exactly one exported keyboard bond in qemu/keys/ (sudo scripts/export-bond.sh)." >&2
   [ -n "$pairs" ] || echo "(Or a driver that pairs in firmware: BT_KB_FEATURES=pairing scripts/build-rust.sh)" >&2
   exit 1
 fi
-if [ "${#bonds[@]}" -eq 1 ] && ! grep -qx "$(python3 -I "$ROOT/scripts/bond-digest.py" "${bonds[0]}")" "$(dirname "$DRIVER")/bt-kb-dxe.bonds" 2>/dev/null; then
-  echo "The driver build doesn't trust ${bonds[0]##*/} (exported after the build?)." >&2
-  echo "Rebuild first, as yourself: scripts/build-rust.sh" >&2
+if [ "${#mouse_bonds[@]}" -gt 1 ]; then
+  echo "More than one exported mouse bond in qemu/keys/: keep the one to use." >&2
   exit 1
 fi
+for f in ${bonds[@]+"${bonds[@]}"} ${mouse_bonds[@]+"${mouse_bonds[@]}"}; do
+  if ! grep -qx "$(python3 -I "$ROOT/scripts/bond-digest.py" "$f")" "$(dirname "$DRIVER")/bt-kb-dxe.bonds" 2>/dev/null; then
+    echo "The driver build doesn't trust ${f##*/} (exported after the build?)." >&2
+    echo "Rebuild first, as yourself: scripts/build-rust.sh" >&2
+    exit 1
+  fi
+done
 if [ ! -f "$FW_SRC" ]; then
   echo "Firmware image $FW_SRC not found (linux-firmware-mediatek)." >&2
   exit 1
@@ -365,7 +388,7 @@ if [ -n "$dry" ]; then
 else
   zstd -q -d -c "$FW_SRC" > "$DEST/$FW_NAME"
 fi
-# The driver uses the first *.bond in its directory: keep exactly one.
+# The driver uses the first *.bond of each kind in its directory: keep one.
 for f in "$DEST"/*.bond; do
   [ -e "$f" ] && delete_bond_file "$f"
 done
@@ -403,6 +426,10 @@ elif [ -n "$sealed_only" ]; then
 else
   run cp "${bonds[0]}" "$DEST/"
   echo "The driver imports the bond at the next boot, then overwrites and deletes ${bonds[0]##*/} on the ESP."
+fi
+if [ "${#mouse_bonds[@]}" -eq 1 ]; then
+  run cp "${mouse_bonds[0]}" "$DEST/"
+  echo "... and the mouse's, ${mouse_bonds[0]##*/}, the same way (into BtKbMouseBond; not sealed to the TPM)."
 fi
 if [ -f "$DEST/bt-kb-dxe.sealed" ]; then
   # The new driver measures differently: predict its PCR 2 now, so the

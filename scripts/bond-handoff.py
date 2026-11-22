@@ -13,10 +13,10 @@ neither shows the key.
   bond-handoff.py keygen KEYFILE     make the private key (mode 600) and print
                                      the public one, for BT_KB_HANDOFF_KEY
   bond-handoff.py pubkey KEYFILE     print the public key of a private one
-  bond-handoff.py open KEYFILE [--var FILE] --out FILE.bond
+  bond-handoff.py open KEYFILE [--mouse] [--var FILE] --out FILE.bond
                                      decrypt BtKbHandOff into a bond file as
                                      export-bond.sh writes them (mode 600)
-  bond-handoff.py import KEYFILE [--var FILE] [--bluez DIR] [--like ADDRESS] [--dry-run]
+  bond-handoff.py import KEYFILE [--mouse] [--var FILE] [--bluez DIR] [--like ADDRESS] [--dry-run]
                                      give the bond to BlueZ: write the key into
                                      the keyboard's info file, if it isn't the
                                      one there already. As root, before
@@ -27,6 +27,8 @@ neither shows the key.
                                      at every pairing is new to BlueZ each time;
                                      this gives it the name and settings BlueZ
                                      has for it under its previous address
+  --mouse: the mouse's bond instead (BtKbMouseHandOff), for a mouse paired
+  in firmware; a bond file gets kind=mouse
   bond-handoff.py selftest           the format against fixed values
 
 The format (version 1), 147 bytes:
@@ -54,6 +56,7 @@ RECORD_LEN = 42
 BLOB_LEN = len(MAGIC) + 65 + RECORD_LEN + 32
 VENDOR = "5223227b-ac96-454e-9bca-f15199748a3c"
 EFIVAR = f"/sys/firmware/efi/efivars/BtKbHandOff-{VENDOR}"
+MOUSE_EFIVAR = f"/sys/firmware/efi/efivars/BtKbMouseHandOff-{VENDOR}"
 # SubjectPublicKeyInfo for a P-256 key, up to the point itself.
 SPKI_P256 = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
 
@@ -153,7 +156,7 @@ def parse_record(record):
 
 def bond_file_text(bond):
     order = ["peer", "peer_type", "adapter", "ltk", "ltk_type", "enc_size", "ediv", "rand"]
-    return "".join(f"{k}={bond[k]}\n" for k in order) + "irk=\n"
+    return "".join(f"{k}={bond[k]}\n" for k in order) + "irk=\n" + (f"kind={bond['kind']}\n" if "kind" in bond else "")
 
 
 def read_variable(path):
@@ -185,7 +188,7 @@ HID_UUID = "00001812-0000-1000-8000-00805f9b34fb"
 def info_with_bond(old, bond):
     """A BlueZ info file with this bond as its pairing. Everything else the
     file had stays; a file that doesn't exist yet gets what BlueZ needs to
-    know the device as an LE keyboard."""
+    know the device as an LE keyboard (or mouse: kind=mouse)."""
     sections, order, current = {}, [], None
     for line in (old or "").splitlines():
         m = re.fullmatch(r"\[(.+)\]", line.strip())
@@ -201,9 +204,10 @@ def info_with_bond(old, bond):
             del sections[name]
             order.remove(name)
     if "General" not in sections:
+        mouse = bond.get("kind") == "mouse"
         sections["General"] = [
-            "Name=Bluetooth keyboard",
-            "Appearance=0x03c1",
+            "Name=Bluetooth mouse" if mouse else "Name=Bluetooth keyboard",
+            "Appearance=0x03c2" if mouse else "Appearance=0x03c1",
             f"AddressType={bond['peer_type']}",
             "SupportedTechnologies=LE;",
             "Trusted=false",
@@ -330,6 +334,9 @@ def selftest():
     assert current_key(old) == ("FF", "1", "2")
     fresh = info_with_bond(None, parsed)
     assert f"Services={HID_UUID};" in fresh and "AddressType=static" in fresh and current_key(fresh) is not None
+    mouse = info_with_bond(None, dict(parsed, kind="mouse"))
+    assert "Name=Bluetooth mouse" in mouse and "Appearance=0x03c2" in mouse and "Appearance=0x03c1" in fresh, mouse
+    assert bond_file_text(dict(parsed, kind="mouse")).endswith("irk=\nkind=mouse\n") and "kind=" not in bond_file_text(parsed)
     with tempfile.TemporaryDirectory() as tmp:
         try:
             import_bond(parsed, tmp, False)
@@ -387,7 +394,8 @@ def main(argv):
         if command == "selftest":
             selftest()
             return 0
-        var = option("--var", EFIVAR)
+        mouse = flag("--mouse")
+        var = option("--var", MOUSE_EFIVAR if mouse else EFIVAR)
         out = option("--out")
         bluez = option("--bluez", "/var/lib/bluetooth")
         like = option("--like")
@@ -414,6 +422,8 @@ def main(argv):
                 print(f"no hand-off at {var}: the driver made none at this boot (no bond paired in firmware, or not built for a key)")
                 return 0 if command == "import" else 1
             bond = parse_record(open_blob(keyfile, read_variable(var)))
+            if mouse:
+                bond["kind"] = "mouse"
             if command == "open":
                 if not out:
                     raise HandOffError("open needs --out FILE.bond: the key doesn't go to the terminal")
