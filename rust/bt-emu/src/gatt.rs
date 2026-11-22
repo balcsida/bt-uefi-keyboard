@@ -34,6 +34,10 @@ pub const H_REPORT_MAP: u16 = 0x004A;
 pub const H_BOOT_KEYS: u16 = 0x004C;
 pub const H_BOOT_KEYS_CCCD: u16 = 0x004D;
 pub const HID_FIRST: u16 = 0x0012;
+/// The emulated mouse's input report (ID 1) and its switch; its table
+/// shares the keyboard's up to the HID service.
+pub const H_MOUSE: u16 = 0x0016;
+pub const H_MOUSE_CCCD: u16 = 0x0017;
 pub const HID_LAST: u16 = 0x0053;
 
 pub const MTU: usize = 23;
@@ -53,6 +57,18 @@ pub const ERR_UNSUPPORTED_GROUP: u8 = 0x10;
 /// bytes; the rest is written to describe the same reports: ID 1 with a
 /// modifier byte and ten key slots (and the LED output report), ID 0x10
 /// with one 16-bit consumer usage (the media keys), and a vendor page.
+/// A plain mouse: report ID 1, five buttons, X and Y as 16-bit relative
+/// values, a wheel as 8 bits.
+pub const MOUSE_REPORT_MAP: &[u8] = &[
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, // Generic Desktop, Mouse, Collection (Application)
+    0x85, 0x01, 0x09, 0x01, 0xA1, 0x00, // Report ID 1, Pointer, Collection (Physical)
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, // 5 buttons
+    0x95, 0x01, 0x75, 0x03, 0x81, 0x01, // 3 bits padding
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06, // X, Y
+    0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, // wheel
+    0xC0, 0xC0,
+];
+
 pub const REPORT_MAP: &[u8] = &[
     0x05, 0x01, // Usage Page (Generic Desktop)
     0x09, 0x06, // Usage (Keyboard)
@@ -247,6 +263,34 @@ impl AttServer {
         b.characteristic(0x2A4A, PROP_READ, &[0x11, 0x01, 0x00, 0x03], true); // HID Information
         assert_eq!(b.characteristic(0x2A4C, PROP_WRITE_NO_RESPONSE, &[0], true), HID_LAST);
         // Device Information.
+        b.service(0x180A);
+        b.characteristic(0x2A29, PROP_READ, b"bt-emu", false);
+        Self { attributes: b.attributes, writes: Vec::new(), requests: 0, errors_sent: 0 }
+    }
+
+    /// The emulated mouse's table: the keyboard's up to the HID service,
+    /// then one input report (ID 1), the Report Map, a boot mouse report.
+    pub fn mouse(bonded_host: bool) -> Self {
+        let mut b = Builder { attributes: Vec::new(), next: 1 };
+        b.service(0x1800);
+        b.characteristic(0x2A00, PROP_READ, b"Emulated Mouse", false);
+        b.characteristic(0x2A01, PROP_READ, &0x03C2u16.to_le_bytes(), false); // appearance: mouse
+        b.characteristic(0x2A04, PROP_READ, &[0x0C, 0x00, 0x0C, 0x00, 0x1E, 0x00, 0x2C, 0x01], false);
+        b.characteristic(0x2AA6, PROP_READ, &[0], false);
+        b.service(0x1801);
+        b.characteristic(0x2A05, PROP_INDICATE, &[], false);
+        b.cccd(false, false);
+        b.service(UUID_BATTERY_SERVICE);
+        assert_eq!(b.characteristic(0x2A19, PROP_READ | PROP_NOTIFY, &[57], false), H_BATTERY);
+        b.cccd(bonded_host, false);
+        assert_eq!(b.service(UUID_HID_SERVICE), HID_FIRST);
+        b.characteristic(0x2A4E, PROP_READ | PROP_WRITE_NO_RESPONSE, &[1], true); // Protocol Mode: report
+        assert_eq!(b.report(0x01, REPORT_INPUT, &[0; 6], bonded_host), H_MOUSE);
+        b.characteristic(UUID_REPORT_MAP, PROP_READ, MOUSE_REPORT_MAP, true);
+        b.characteristic(0x2A33, PROP_READ | PROP_NOTIFY, &[0; 3], true); // Boot Mouse Input
+        b.cccd(false, true);
+        b.characteristic(0x2A4A, PROP_READ, &[0x11, 0x01, 0x00, 0x02], true); // HID Information
+        b.characteristic(0x2A4C, PROP_WRITE_NO_RESPONSE, &[0], true);
         b.service(0x180A);
         b.characteristic(0x2A29, PROP_READ, b"bt-emu", false);
         Self { attributes: b.attributes, writes: Vec::new(), requests: 0, errors_sent: 0 }

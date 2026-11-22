@@ -2,8 +2,8 @@
 //! `usb-redir` device connects to.
 //!
 //! ```text
-//! bt-emu --socket PATH [--bond FILE] [--state FILE] [--script FILE] [--screen FILE] [--log FILE] [--quiet]
-//!        [--timeout SECONDS]
+//! bt-emu --socket PATH [--bond FILE] [--state FILE] [--mouse] [--mouse-bond FILE] [--mouse-state FILE]
+//!        [--script FILE] [--screen FILE] [--log FILE] [--quiet] [--timeout SECONDS]
 //!
 //! qemu ... -chardev socket,id=emu,path=PATH -device usb-redir,chardev=emu
 //! ```
@@ -15,6 +15,11 @@
 //! pairing made in one boot of the guest is still there at the next. If
 //! the file exists, the bond in it (or its absence) replaces the one of
 //! `--bond`; it is rewritten whenever the keyboard's bond changes.
+//! `--mouse`: a mouse in range too, at C0:00:00:00:00:03 unless its bond
+//! file says otherwise (`--mouse-bond`, `--mouse-state`: as for the
+//! keyboard; either of them implies `--mouse`). It has link handle 0x0201
+//! and pairs by Just Works; a script's `device mouse` makes its steps act
+//! on it.
 //! `--script`: what the keyboard's user does (see `script.rs`). The
 //! program ends when QEMU closes the connection, and exits with 1 if a
 //! step of the script failed.
@@ -29,7 +34,8 @@ use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use bt_emu::radio::{Bond, Config, Radio};
+use bt_emu::air::Air;
+use bt_emu::radio::{Bond, Config, Radio, HANDLE};
 use bt_emu::script::{self, Script};
 use bt_emu::usbdev::{FromHost, UsbDev};
 use bt_emu::usbredir::{self, Framer};
@@ -40,6 +46,9 @@ struct Args {
     socket: Option<PathBuf>,
     bond: Option<PathBuf>,
     state: Option<PathBuf>,
+    mouse: bool,
+    mouse_bond: Option<PathBuf>,
+    mouse_state: Option<PathBuf>,
     script: Option<PathBuf>,
     screen: Option<PathBuf>,
     log: Option<PathBuf>,
@@ -48,7 +57,9 @@ struct Args {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: bt-emu --socket PATH [--bond FILE] [--state FILE] [--script FILE] [--screen FILE] [--log FILE] [--quiet] [--timeout SECONDS]");
+    eprintln!(
+        "usage: bt-emu --socket PATH [--bond FILE] [--state FILE] [--mouse] [--mouse-bond FILE] [--mouse-state FILE] [--script FILE] [--screen FILE] [--log FILE] [--quiet] [--timeout SECONDS]"
+    );
     ExitCode::from(2)
 }
 
@@ -60,6 +71,9 @@ fn parse_args() -> Option<Args> {
             "--socket" => args.socket = Some(it.next()?.into()),
             "--bond" => args.bond = Some(it.next()?.into()),
             "--state" => args.state = Some(it.next()?.into()),
+            "--mouse" => args.mouse = true,
+            "--mouse-bond" => args.mouse_bond = Some(it.next()?.into()),
+            "--mouse-state" => args.mouse_state = Some(it.next()?.into()),
             "--script" => args.script = Some(it.next()?.into()),
             "--log" => args.log = Some(it.next()?.into()),
             "--quiet" => args.quiet = true,
@@ -82,18 +96,35 @@ fn config_from_bond(text: &str) -> Result<Config, String> {
     })
 }
 
-fn run(args: Args) -> Result<bool, String> {
-    let mut cfg = match &args.bond {
+/// A device's configuration: from its bond file, then its state file.
+fn device_config(bond: &Option<PathBuf>, state: &Option<PathBuf>, base: Config) -> Result<Config, String> {
+    let mut cfg = match bond {
         Some(path) => {
             let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            config_from_bond(&text).map_err(|e| format!("{}: {e}", path.display()))?
+            Config { handle: base.handle, mouse: base.mouse, ..config_from_bond(&text).map_err(|e| format!("{}: {e}", path.display()))? }
         }
-        None => Config::default(),
+        None => base,
     };
-    if let Some(text) = args.state.as_ref().and_then(|path| std::fs::read_to_string(path).ok()) {
-        cfg.bond = Bond::from_text(&text).map_err(|e| format!("{}: {e}", args.state.as_ref().unwrap().display()))?;
+    if let Some(text) = state.as_ref().and_then(|path| std::fs::read_to_string(path).ok()) {
+        cfg.bond = Bond::from_text(&text).map_err(|e| format!("{}: {e}", state.as_ref().unwrap().display()))?;
     }
-    let mut saved_bond = cfg.bond;
+    Ok(cfg)
+}
+
+fn run(args: Args) -> Result<bool, String> {
+    let cfg = device_config(&args.bond, &args.state, Config::default())?;
+    let mut devices = vec![Radio::new(cfg.clone())];
+    let mut states = vec![args.state.clone()];
+    if args.mouse || args.mouse_bond.is_some() || args.mouse_state.is_some() {
+        let base = Config { bd_addr: cfg.bd_addr, kbd_addr: [0x03, 0, 0, 0, 0, 0xC0], handle: HANDLE + 1, mouse: true, ..Config::default() };
+        let mouse = device_config(&args.mouse_bond, &args.mouse_state, base)?;
+        if mouse.bd_addr != cfg.bd_addr {
+            return Err(String::from("the keyboard's and the mouse's bonds are for different controllers"));
+        }
+        devices.push(Radio::new(mouse));
+        states.push(args.mouse_state.clone());
+    }
+    let mut saved: Vec<Option<Bond>> = devices.iter().map(|d| d.cfg.bond).collect();
     let steps = match &args.script {
         Some(path) => {
             let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -102,19 +133,25 @@ fn run(args: Args) -> Result<bool, String> {
         None => Vec::new(),
     };
     let mut script = Script::new(steps).with_screen(args.screen.clone());
-    let mut radio = Radio::new(cfg);
+    let mut air = Air::new(devices);
     let mut dev = UsbDev::new();
 
     let socket = args.socket.as_ref().unwrap();
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
-    note!(
-        "bt-emu: an MT7922 at {}, a keyboard at {} ({}); waiting for QEMU on {}",
-        uefi_bt::bond::addr_text(&radio.cfg.bd_addr),
-        uefi_bt::bond::addr_text(&radio.cfg.kbd_addr),
-        if radio.cfg.bond.is_some() { "bonded to this controller" } else { "not bonded" },
-        socket.display()
-    );
+    let named: Vec<String> = air
+        .devices
+        .iter()
+        .map(|d| {
+            format!(
+                "a {} at {} ({})",
+                if d.cfg.mouse { "mouse" } else { "keyboard" },
+                uefi_bt::bond::addr_text(&d.cfg.kbd_addr),
+                if d.cfg.bond.is_some() { "bonded to this controller" } else { "not bonded" }
+            )
+        })
+        .collect();
+    note!("bt-emu: an MT7922 at {}, {}; waiting for QEMU on {}", uefi_bt::bond::addr_text(&cfg.bd_addr), named.join(", "), socket.display());
     let (stream, _) = listener.accept().map_err(|e| format!("accepting QEMU's connection: {e}"))?;
     let mut writer = stream.try_clone().map_err(|e| format!("{e}"))?;
     let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>();
@@ -147,7 +184,7 @@ fn run(args: Args) -> Result<bool, String> {
             note!("bt-emu: time limit reached");
             break;
         }
-        let wake = [radio.next_deadline(), script_wake].into_iter().flatten().fold(now + 50, u64::min);
+        let wake = [air.next_deadline(), script_wake].into_iter().flatten().fold(now + 50, u64::min);
         match rx.recv_timeout(Duration::from_millis(wake.saturating_sub(now))) {
             Ok(Some(bytes)) => framer.push(&bytes),
             Ok(None) | Err(RecvTimeoutError::Disconnected) => gone = true,
@@ -160,7 +197,7 @@ fn run(args: Args) -> Result<bool, String> {
             }
         }
         let now = now_ms();
-        radio.advance(now);
+        air.advance(now);
         while let Some(packet) = framer.next()? {
             if packet.kind == usbredir::HELLO {
                 let caps = usbredir::hello_caps(&packet.body).unwrap_or(0);
@@ -177,27 +214,29 @@ fn run(args: Args) -> Result<bool, String> {
             }
             for message in dev.from_host.drain(..) {
                 match message {
-                    FromHost::Command(command) => radio.command(&command),
-                    FromHost::Acl(packet) => radio.acl_from_host(&packet),
-                    FromHost::PowerOff => radio.power_off(),
+                    FromHost::Command(command) => air.command(&command),
+                    FromHost::Acl(packet) => air.acl_from_host(&packet),
+                    FromHost::PowerOff => air.power_off(),
                 }
             }
         }
-        script_wake = script.run(now, &mut radio, &mut dev);
-        if radio.cfg.bond != saved_bond {
-            saved_bond = radio.cfg.bond;
-            if let Some(path) = &args.state {
-                if let Err(e) = std::fs::write(path, Bond::to_text(&saved_bond)) {
-                    note!("bt-emu: writing {} failed: {e}", path.display());
+        script_wake = script.run(now, &mut air, &mut dev);
+        for (i, d) in air.devices.iter().enumerate() {
+            if d.cfg.bond != saved[i] {
+                saved[i] = d.cfg.bond;
+                if let Some(path) = &states[i] {
+                    if let Err(e) = std::fs::write(path, Bond::to_text(&saved[i])) {
+                        note!("bt-emu: writing {} failed: {e}", path.display());
+                    }
                 }
             }
         }
         // What the script or the host just started may be due at once.
-        radio.advance(now);
-        for event in radio.events.drain(..) {
+        air.advance(now);
+        for event in air.take_events() {
             dev.push_event(event);
         }
-        for packet in radio.acl.drain(..) {
+        for packet in air.take_acl() {
             dev.push_acl(packet);
         }
         dev.flush();
@@ -209,7 +248,7 @@ fn run(args: Args) -> Result<bool, String> {
         }
     }
 
-    let (s, f) = (&dev.stats, &radio.facts);
+    let (s, f) = (&dev.stats, &air.devices[0].facts);
     note!(
         "summary: usb: {} control transfers, {} HCI commands, {} WMT commands, {} events, {} ACL packets out, {} ACL transfers in ({} merged, {} packets split, {} requeued after a cancel, {} lost to one), {} reads cancelled, {} requests stalled",
         s.control, f.commands, s.wmt_commands, s.events, s.acl_out, s.acl_in_transfers, s.merged_transfers, s.split_packets, s.requeued, s.lost, s.cancelled_reads, s.stalls
@@ -218,6 +257,13 @@ fn run(args: Args) -> Result<bool, String> {
         "summary: link: {} connections, {} encryptions ({} refused, {} MIC failures), {} ATT requests, {} key reports sent, {} pairing packets from the host, {} disconnects by the host, {} by the keyboard, {} parameter requests ({} accepted)",
         f.connections, f.encryptions, f.encryptions_refused, f.mic_failures, f.att_requests, f.key_reports_sent, f.smp_from_host, f.host_disconnects, f.kbd_disconnects, f.param_requests, f.param_accepted
     );
+    for d in &air.devices[1..] {
+        let f = &d.facts;
+        note!(
+            "summary: mouse: {} connections, {} encryptions ({} refused), {} ATT requests, {} reports sent, {} pairing packets from the host, {} disconnects by the host, {} by the mouse",
+            f.connections, f.encryptions, f.encryptions_refused, f.att_requests, f.key_reports_sent, f.smp_from_host, f.host_disconnects, f.kbd_disconnects
+        );
+    }
     if !f.unknown_commands.is_empty() {
         note!("summary: HCI commands that aren't emulated: {:04x?}", f.unknown_commands);
     }

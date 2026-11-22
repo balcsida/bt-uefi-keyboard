@@ -40,6 +40,7 @@ use crate::note;
 use crate::smp::{Ends, Smp};
 
 /// The handle the MT7922 gives its first LE link.
+/// The first device's link handle, as on the MT7922.
 pub const HANDLE: u16 = 0x0200;
 const CID_ATT: u16 = 0x0004;
 const CID_SIGNALING: u16 = 0x0005;
@@ -129,6 +130,11 @@ pub struct Config {
     /// together with the Encryption Change, and may overtake it, since
     /// events and data travel through different USB pipes.
     pub pairing_keys_delay_ms: u64,
+    /// This device's link handle (the MT7922 numbers from 0x0200).
+    pub handle: u16,
+    /// A mouse rather than a keyboard: its GATT table, name and
+    /// appearance, and Just Works pairing (it has no keys for a passkey).
+    pub mouse: bool,
 }
 
 impl Default for Config {
@@ -150,6 +156,8 @@ impl Default for Config {
             supervision_ms: 2000,
             encryption_change_v1: false,
             pairing_keys_delay_ms: 15,
+            handle: HANDLE,
+            mouse: false,
         }
     }
 }
@@ -244,6 +252,11 @@ const SCAN_RSP: u8 = 0x04;
 const DIRECTED_MS: u64 = 1280;
 const ADV_INTERVAL_MS: u64 = 100;
 pub const KEYBOARD_NAME: &str = "Emulated Keyboard";
+pub const MOUSE_NAME: &str = "Emulated Mouse";
+
+fn table(cfg: &Config, bonded: bool) -> AttServer {
+    if cfg.mouse { AttServer::mouse(bonded) } else { AttServer::keyboard(bonded) }
+}
 
 /// Something the keyboard wants to send.
 struct Outgoing {
@@ -317,14 +330,15 @@ const LE_ENHANCED_CONNECTION_COMPLETE: u8 = 0x0A;
 
 impl Radio {
     pub fn new(cfg: Config) -> Self {
-        let att = AttServer::keyboard(cfg.bond.is_some());
+        let att = table(&cfg, cfg.bond.is_some());
+        let smp = Smp::new(if cfg.mouse { crate::smp::Settings { io: crate::smp::IO_NO_INPUT_NO_OUTPUT, ..Default::default() } } else { Default::default() });
         Self {
             cfg,
             facts: Facts::default(),
             events: VecDeque::new(),
             acl: VecDeque::new(),
             att,
-            smp: Smp::new(Default::default()),
+            smp,
             pairings_applied: 0,
             random_addr: [0; 6],
             now: 0,
@@ -443,7 +457,7 @@ impl Radio {
     }
 
     fn connection_complete(&mut self, status: u8, link: Option<&Link>) {
-        let [h_lo, h_hi] = HANDLE.to_le_bytes();
+        let [h_lo, h_hi] = self.cfg.handle.to_le_bytes();
         let (interval, latency, timeout) = link.map_or((0, 0, 0), |l| (l.interval, l.latency, l.timeout));
         let peer = if status == 0 { self.cfg.kbd_addr } else { [0; 6] };
         let peer_type = u8::from(status == 0 && self.cfg.kbd_random);
@@ -462,7 +476,7 @@ impl Radio {
     }
 
     fn encryption_change(&mut self, status: u8, on: bool) {
-        let [lo, hi] = HANDLE.to_le_bytes();
+        let [lo, hi] = self.cfg.handle.to_le_bytes();
         if self.event_mask_page_2 & EVENT_2_ENCRYPTION_CHANGE_V2 != 0 && !self.cfg.encryption_change_v1 {
             self.event(0x59, &[status, lo, hi, u8::from(on), if on { 16 } else { 0 }]);
         } else if self.event_mask & EVENT_ENCRYPTION_CHANGE != 0 {
@@ -473,7 +487,7 @@ impl Radio {
     }
 
     fn disconnection_complete(&mut self, reason: u8) {
-        let [lo, hi] = HANDLE.to_le_bytes();
+        let [lo, hi] = self.cfg.handle.to_le_bytes();
         if self.event_mask & EVENT_DISCONNECTION_COMPLETE != 0 {
             self.event(0x05, &[0, lo, hi, reason]);
         }
@@ -525,8 +539,8 @@ impl Radio {
         let p = &cmd[3..];
         self.facts.commands += 1;
         let u16_at = |at: usize| u16::from_le_bytes([p[at], p[at + 1]]);
-        let handle_ok = |at: usize, radio: &Self| p.len() >= at + 2 && u16_at(at) & 0x0FFF == HANDLE && radio.link.is_some();
-        let [h_lo, h_hi] = HANDLE.to_le_bytes();
+        let handle_ok = |at: usize, radio: &Self| p.len() >= at + 2 && u16_at(at) & 0x0FFF == radio.cfg.handle && radio.link.is_some();
+        let [h_lo, h_hi] = self.cfg.handle.to_le_bytes();
         match (opcode, p.len()) {
             // Disconnect: handle, reason.
             (0x0406, 3) => {
@@ -624,7 +638,9 @@ impl Radio {
             }
             // LE Create Connection.
             (0x200D, 25) => {
-                if self.link.is_some() || self.initiating.is_some() {
+                // (A controller connects to others while connected: only
+                // one LE Create Connection may be pending.)
+                if self.initiating.is_some() {
                     return self.status(opcode, ERR_COMMAND_DISALLOWED);
                 }
                 let mut peer = [0u8; 6];
@@ -768,9 +784,10 @@ impl Radio {
             return (ADV_DIRECT_IND, Vec::new());
         }
         // Flags (limited discoverable in pairing mode; never BR/EDR),
-        // appearance: keyboard, 16-bit services: HID.
+        // appearance (keyboard or mouse), 16-bit services: HID.
         let flags = if self.pairing_mode { 0x05 } else { 0x04 };
-        (ADV_IND, vec![2, 0x01, flags, 3, 0x19, 0xC1, 0x03, 3, 0x03, 0x12, 0x18])
+        let appearance = if self.cfg.mouse { 0xC2 } else { 0xC1 };
+        (ADV_IND, vec![2, 0x01, flags, 3, 0x19, appearance, 0x03, 3, 0x03, 0x12, 0x18])
     }
 
     fn adv_report(&mut self, kind: u8, data: &[u8]) {
@@ -879,7 +896,7 @@ impl Radio {
                 // 3 from the driver's start, fitted in a boot's second
                 // connection and not in its first).
                 self.signal_id = 1;
-                note!("link: connected (handle {HANDLE:#06x}, interval {} x 1.25 ms)", link.interval);
+                note!("link: connected (handle {:#06x}, interval {} x 1.25 ms)", self.cfg.handle, link.interval);
                 self.facts.connections += 1;
                 self.connection_complete(0, Some(&link));
                 self.link = Some(link);
@@ -953,7 +970,7 @@ impl Radio {
                 let Some(link) = self.link.as_mut() else { return };
                 (link.interval, link.latency, link.timeout) = (interval, latency, timeout);
                 self.facts.connection_updates += 1;
-                let [lo, hi] = HANDLE.to_le_bytes();
+                let [lo, hi] = self.cfg.handle.to_le_bytes();
                 let mut p = vec![0, lo, hi];
                 for v in [interval, latency, timeout] {
                     p.extend_from_slice(&v.to_le_bytes());
@@ -1002,8 +1019,9 @@ impl Radio {
                     let mut kinds = vec![(kind, data)];
                     if kind == ADV_IND && self.scan_active {
                         // The answer to the host's scan request: the name.
-                        let mut name = vec![KEYBOARD_NAME.len() as u8 + 1, 0x09];
-                        name.extend_from_slice(KEYBOARD_NAME.as_bytes());
+                        let own = if self.cfg.mouse { MOUSE_NAME } else { KEYBOARD_NAME };
+                        let mut name = vec![own.len() as u8 + 1, 0x09];
+                        name.extend_from_slice(own.as_bytes());
                         kinds.push((SCAN_RSP, name));
                     }
                     for (kind, data) in kinds {
@@ -1034,7 +1052,7 @@ impl Radio {
         for (i, chunk) in pdu.chunks(usize::from(LE_ACL_LENGTH)).enumerate() {
             // Packet boundary: 0b10 starts a PDU, 0b01 continues it.
             let flags: u16 = if i == 0 { 0x2000 } else { 0x1000 };
-            let mut packet = (HANDLE | flags).to_le_bytes().to_vec();
+            let mut packet = (self.cfg.handle | flags).to_le_bytes().to_vec();
             packet.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
             packet.extend_from_slice(chunk);
             self.acl.push_back(packet);
@@ -1055,13 +1073,13 @@ impl Radio {
             return;
         };
         let raw = u16::from_le_bytes([a, b]);
-        if self.link.is_none() || raw & 0x0FFF != HANDLE || data.len() != usize::from(u16::from_le_bytes([c, d])) {
+        if self.link.is_none() || raw & 0x0FFF != self.cfg.handle || data.len() != usize::from(u16::from_le_bytes([c, d])) {
             note!("acl: packet for handle {:#06x} dropped (no such link, or a bad length)", raw & 0x0FFF);
             return;
         }
         self.facts.acl_from_host += 1;
         // The controller has room again at once.
-        let [lo, hi] = HANDLE.to_le_bytes();
+        let [lo, hi] = self.cfg.handle.to_le_bytes();
         self.event(0x13, &[1, lo, hi, 1, 0]);
         let continues = (raw >> 12) & 0b11 == 0b01;
         if continues {
@@ -1180,7 +1198,8 @@ impl Radio {
             // Key reports are kept until the host has turned their
             // notifications on, and sent then: the real keyboard did so
             // with the passkey typed on it (Nov 21).
-            if self.outbox.front().is_some_and(|o| o.key_report) && !self.att.notifying(gatt::H_KEYS_CCCD) {
+            let input_cccd = if self.cfg.mouse { gatt::H_MOUSE_CCCD } else { gatt::H_KEYS_CCCD };
+            if self.outbox.front().is_some_and(|o| o.key_report) && !self.att.notifying(input_cccd) {
                 return;
             }
             if self.now < self.next_send_at {
@@ -1213,7 +1232,7 @@ impl Radio {
     /// notification switches go back to off with the bond).
     pub fn set_bond(&mut self, bond: Option<Bond>) {
         if self.cfg.bond.is_some() != bond.is_some() {
-            self.att = AttServer::keyboard(bond.is_some());
+            self.att = table(&self.cfg, bond.is_some());
             self.writes_seen = 0;
         }
         self.cfg.bond = bond;
@@ -1243,6 +1262,27 @@ impl Radio {
     }
 
     /// A key pressed and released.
+    /// A mouse report: buttons (bit 0 left, 1 right, 2 middle), movement,
+    /// wheel. It waits for encryption and the switch, as key reports do.
+    pub fn mouse_report(&mut self, buttons: u8, dx: i16, dy: i16, wheel: i8) {
+        let mut payload = vec![0x1B];
+        payload.extend_from_slice(&gatt::H_MOUSE.to_le_bytes());
+        payload.push(buttons);
+        payload.extend_from_slice(&dx.to_le_bytes());
+        payload.extend_from_slice(&dy.to_le_bytes());
+        payload.push(wheel as u8);
+        self.outbox.push_back(Outgoing { cid: CID_ATT, payload, gap_ms: self.cfg.key_interval_ms, secure: true, key_report: true });
+        self.last_activity = self.now;
+        self.pump();
+    }
+
+    /// Another device took the host's pending connection: this one's
+    /// chance is gone with it (one connection per LE Create Connection).
+    pub fn stop_initiating(&mut self) {
+        self.initiating = None;
+        self.disarm(|t| *t == Timer::Connect);
+    }
+
     pub fn tap(&mut self, modifiers: u8, key: u8) {
         self.key_report(modifiers, &[key], None);
         self.key_report(0, &[], None);
@@ -1290,7 +1330,8 @@ impl Radio {
     /// of that switch's write (Nov 21), and with the driver 0.3 s after
     /// the first request, the switch being on from the bond (Nov 3).
     fn second_request(&mut self) {
-        if self.link.as_ref().is_some_and(|l| l.agreed == 1 && l.asked.is_none()) && self.att.notifying(gatt::H_CONSUMER_CCCD) {
+        // (The keyboard's habit; nothing is known of a mouse's.)
+        if !self.cfg.mouse && self.link.as_ref().is_some_and(|l| l.agreed == 1 && l.asked.is_none()) && self.att.notifying(gatt::H_CONSUMER_CCCD) {
             self.request_params(12, 12, 20, 200);
         }
     }
@@ -1436,7 +1477,14 @@ mod tests {
         assert_eq!(&ev[..7], &[0x3E, 31, 0x0A, 0, 0x00, 0x02, 0]);
         assert_eq!((ev[7], &ev[8..14]), (1, &r.cfg.kbd_addr[..]));
         assert_eq!(uefi_bt::link::link_event(&ev), Some(uefi_bt::link::LinkEvent::Connected { handle: HANDLE, peer: r.cfg.kbd_addr, peer_random: true, central: true }));
-        // A second connection attempt meanwhile isn't allowed.
+        // Another attempt meanwhile (for another device) is taken, and
+        // doesn't connect this one twice; one more while that is pending
+        // isn't allowed.
+        r.events.clear();
+        create_connection(&mut r);
+        assert_eq!(r.events.back().unwrap()[..3], [0x0F, 4, 0]);
+        r.advance(2000);
+        assert!(r.events.iter().all(|e| !matches!(uefi_bt::link::link_event(e), Some(uefi_bt::link::LinkEvent::Connected { .. }))));
         create_connection(&mut r);
         assert_eq!(r.events.back().unwrap()[..3], [0x0F, 4, ERR_COMMAND_DISALLOWED]);
     }

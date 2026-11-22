@@ -19,6 +19,7 @@
 //! - [`usbdev`]: descriptors, MediaTek's vendor channel, the HCI pipes.
 //! - [`usbredir`]: the wire protocol to QEMU.
 
+pub mod air;
 pub mod gatt;
 pub mod log;
 pub mod radio;

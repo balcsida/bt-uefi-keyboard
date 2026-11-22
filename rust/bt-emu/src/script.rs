@@ -6,6 +6,10 @@
 //! wait encrypted             wait for a state (30 s at most, or `wait encrypted 5000`)
 //! wait connections >= 2      ... or for a counter (see `value` below)
 //! sleep 500                  milliseconds
+//! device mouse               the steps that follow act on the mouse (bt-emu --mouse), and
+//!                            `device keyboard` back on the keyboard (the default)
+//! move 10 -5 1 0             a mouse report: movement x and y, then buttons (bit 0 left,
+//!                            1 right, 2 middle) and wheel, which may be left out
 //! wake                       a key that sends nothing: the keyboard wakes and advertises
 //! pairing-mode               its pairing button: discoverable, undirected advertising,
 //!                            the old bond forgotten
@@ -52,6 +56,7 @@
 use std::path::PathBuf;
 
 use crate::note;
+use crate::air::Air;
 use crate::radio::Radio;
 use crate::smp;
 use crate::usbdev::UsbDev;
@@ -76,6 +81,9 @@ pub struct Check {
 pub enum Step {
     Wait(Check, u64),
     Sleep(u64),
+    /// The mouse (true) or the keyboard.
+    Device(bool),
+    Move(i16, i16, u8, i8),
     Wake,
     PairingMode,
     Passkey(u32),
@@ -203,6 +211,25 @@ pub fn parse(text: &str) -> Result<Vec<(usize, Step)>, String> {
                     Step::Wait(parse_check(condition)?, timeout)
                 }
                 "sleep" => Step::Sleep(number(0)?),
+                "device" => match tokens.as_slice() {
+                    ["mouse"] => Step::Device(true),
+                    ["keyboard"] => Step::Device(false),
+                    _ => return Err("device keyboard, or device mouse".into()),
+                },
+                "move" => {
+                    let int = |i: usize| -> Result<i64, String> {
+                        tokens.get(i).map_or(Ok(0), |t| t.parse::<i64>().map_err(|_| format!("not a number: {t}")))
+                    };
+                    if !(2..=4).contains(&tokens.len()) {
+                        return Err("move DX DY [BUTTONS [WHEEL]]".into());
+                    }
+                    let (dx, dy, buttons, wheel) = (int(0)?, int(1)?, int(2)?, int(3)?);
+                    let fits = |v: i64, lo: i64, hi: i64| (lo..=hi).contains(&v);
+                    if !(fits(dx, -32767, 32767) && fits(dy, -32767, 32767) && fits(buttons, 0, 31) && fits(wheel, -127, 127)) {
+                        return Err("move: out of range".into());
+                    }
+                    Step::Move(dx as i16, dy as i16, buttons as u8, wheel as i8)
+                }
                 "wake" => Step::Wake,
                 "pairing-mode" => Step::PairingMode,
                 "passkey" => match tokens.as_slice() {
@@ -471,9 +498,23 @@ impl Script {
 
     /// Run until a step has to wait. Returns when to look again, if it's
     /// a matter of time.
-    pub fn run(&mut self, now: u64, radio: &mut Radio, dev: &mut UsbDev) -> Option<u64> {
+    pub fn run(&mut self, now: u64, air: &mut Air, dev: &mut UsbDev) -> Option<u64> {
         while !self.stopped && self.at < self.steps.len() {
             let (line, step) = self.steps[self.at].clone();
+            if let Step::Device(mouse) = step {
+                match air.devices.iter().position(|d| d.cfg.mouse == mouse) {
+                    Some(i) => air.selected = i,
+                    None => {
+                        note!("script: line {line}: FAILED: there is no {} (bt-emu --mouse)", if mouse { "mouse" } else { "keyboard" });
+                        self.failures += 1;
+                        self.stopped = true;
+                        return None;
+                    }
+                }
+                self.at += 1;
+                continue;
+            }
+            let radio = air.sel();
             match step {
                 Step::Wait(check, timeout) => {
                     let since = *self.since.get_or_insert(now);
@@ -500,6 +541,16 @@ impl Script {
                     if now.saturating_sub(since) < ms {
                         return Some(since + ms);
                     }
+                }
+                Step::Device(_) => unreachable!(),
+                Step::Move(dx, dy, buttons, wheel) => {
+                    if !radio.cfg.mouse {
+                        note!("script: line {line}: FAILED: move is for the mouse (device mouse)");
+                        self.failures += 1;
+                        self.stopped = true;
+                        return None;
+                    }
+                    radio.mouse_report(buttons, dx, dy, wheel);
                 }
                 Step::Wake => radio.wake(),
                 Step::PairingMode => radio.enter_pairing_mode(),
@@ -654,7 +705,7 @@ mod tests {
 
     #[test]
     fn a_script_waits_checks_and_fails_visibly() {
-        let mut radio = Radio::new(Config::default());
+        let mut radio = Air::new(vec![Radio::new(Config::default())]);
         let mut dev = UsbDev::new();
         let steps = parse("expect connected = 0\nsleep 100\nwait connected 50\nnote never reached\n").unwrap();
         let mut script = Script::new(steps);
@@ -667,6 +718,31 @@ mod tests {
         assert_eq!(script.run(1150, &mut radio, &mut dev), None);
         assert!(script.finished());
         assert_eq!(script.failures, 1);
+    }
+
+    #[test]
+    fn steps_for_the_mouse() {
+        assert!(parse("device mouse\nmove 10 -5\nmove 0 0 1 -3\ndevice keyboard\n").is_ok());
+        for bad in ["device trackball", "move 1", "move 1 2 3 4 5", "move 40000 0", "move 0 0 64", "move a b"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let mouse = Radio::new(Config { mouse: true, handle: crate::radio::HANDLE + 1, ..Config::default() });
+        let mut air = Air::new(vec![Radio::new(Config::default()), mouse]);
+        let mut dev = UsbDev::new();
+        // A report the mouse can't send yet wakes it: it advertises.
+        let mut script = Script::new(parse("device mouse\nmove 3 4 1\n").unwrap());
+        script.run(0, &mut air, &mut dev);
+        assert_eq!((script.failures, air.selected), (0, 1));
+        assert!(air.devices[1].is_advertising() && !air.devices[0].is_advertising());
+        assert_eq!(air.devices[1].unsent(), 1);
+        // Move is the mouse's, and there has to be one.
+        let mut keyboard = Script::new(parse("device keyboard\nmove 1 1\n").unwrap());
+        keyboard.run(0, &mut air, &mut dev);
+        assert_eq!(keyboard.failures, 1);
+        let mut alone = Air::new(vec![Radio::new(Config::default())]);
+        let mut none = Script::new(parse("device mouse\n").unwrap());
+        none.run(0, &mut alone, &mut dev);
+        assert_eq!(none.failures, 1);
     }
 
     #[test]
