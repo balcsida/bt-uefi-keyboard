@@ -19,6 +19,7 @@ tooling (UEFI shell, OVMF builds).
 | 4. Driver (`bt-kb-dxe.efi`) | Shell done on hardware (Nov 1): loaded from the shell, the driver made the Bluetooth keyboard a console keyboard, the wake keys were replayed, and the OS hand-off left Linux a working controller (setup 173 ms). Since then: started by a USB notify the moment the controller appears, refuses a second load, and remembers the keyboard's layout between boots (`BtKbGatt`). Offline, as a Driver#### at boot, its F2 opens OVMF's boot menu. **Done in OVMF on the real controller and keyboard (Nov 2):** loaded at boot, ready 0.65 s in; an F2 on the Bluetooth keyboard during the countdown opened the boot menu, delivered 180 ms after the keyboard connected (remembered layout); setup worked; Reset handed the controller back and Linux took over (setup 181 ms). |
 | 5. Real board (AMI Aptio) | **The firmware loads the driver at every boot (Nov 2)**, from a Driver#### entry with the firmware's full device path (it ignores efibootmgr's short form). AMI's USB stack works, and AMI signals BeforeExitBootServices: the driver hands the controller back when Linux starts. **Del on the Bluetooth keyboard gets into AMI setup, and typing works there.** The 4–6 s stalls of the first session (TrouBLE 0.8 handles only Encryption Change v1, the controller sends v2) are fixed and confirmed after a cold boot: one connection for the whole session. **Warm reboots failed because of AMI's Fast Boot**, which was on before the project: a fast boot skips Driver#### entries, so the driver never ran (22:52: boot loader after 10.7 s, against 14–15 s in full boots). With Fast Boot off, a warm reboot ran the driver (23:15): keys flowed into Limine, and the boot record (`BtKbLastBoot`), which survives boots that end early, worked. **The security-hardened driver runs on the board (Nov 3, Secure Boot off):** it imported the bond, overwrote and deleted the file on the ESP, and Linux can't see the stored copy. Its TPM log agrees with the firmware's event log (no separator measured before it), and it extends PCR 8, which nothing else uses. **Del into setup works with it too:** the bond came from the hidden variable, the first Del arrived 0.74 s after the driver loaded, and after the keyboard had ended the link the next key press reconnected it, keys flowing 189 ms later. (Taken for its idle timeout then; it was its 60 s wait for an answer to its parameter request, see [On the real keyboard](#on-the-real-keyboard-nov-21).) One key ran away in setup: its release report was lost, and it repeated until the next key press (see Known risks). **The reworked ACL reader ran on the board (Nov 4):** 593 key reports in about a minute of setup, every notification decoded, and no key ran away (none flagged by the driver, none noticed). But nothing on the pipe needed rescuing either, so where the release was lost is still open. Next: more sessions, a reset from setup, one Windows boot. |
 | Keyboard layouts | **Offline (Nov 22):** 25 layouts, generated from xkeyboard-config; US stays the default. `board-install.sh --layout hu` selects one. See [Keyboard layouts](#keyboard-layouts). Not yet on the board. |
+| Mouse | **Offline (Nov 22):** a Bluetooth mouse next to the keyboard, as the firmware's pointer (Simple Pointer). Its bond comes from Linux like the keyboard's, or the driver pairs it at boot: Just Works, after the user confirms the mouse with Enter on the keyboard. A mouse paired in firmware is handed to Linux like the keyboard. See [Mouse](#mouse). Not yet on the board, and never tried with a real mouse. |
 | Pairing in firmware (optional, off by default) | **Works on the real board (Nov 21):** at a boot with no bond the firmware's screen showed the passkey, the keyboard paired and typed, and Linux took the bond over through `bt-kb-handoff.service`. Before that, eight runs on the real keyboard through QEMU. A driver built with the `pairing` feature finds a keyboard in pairing mode at boot, shows a passkey, pairs, and hands the bond to the OS. See [Pairing in firmware](#pairing-in-firmware-optional). |
 
 ## Layout
@@ -34,11 +35,14 @@ rust/                   Cargo workspace
   bt-hci-probe/         milestone 1 app
   bt-le-scan/           milestone 2 app
   bt-kb-probe/          milestone 3 app: connect, encrypt with the exported key, boot protocol, key reports
-  bt-kb-dxe/            milestone 4: the UEFI driver (binding, timer, TrouBLE session, Simple Text Input)
-  bt-kb-log/            `btlog` in the UEFI shell: prints the driver's log and variables as text
+  bt-kb-dxe/            milestone 4: the UEFI driver (binding, timer, TrouBLE session, Simple Text Input,
+                        and Simple Pointer for a mouse)
+  bt-kb-log/            `btlog` in the UEFI shell: prints the driver's log and variables as text;
+                        `btlog -pointer SECONDS` shows what the console's pointer reports
   ebs-test/             calls ExitBootServices and powers off, to test the driver's OS hand-off
-  bt-emu/               host program: an emulated MT7922 with a BLE keyboard behind it, which QEMU attaches
-                        as a usb-redir device, so the offline tests run the real driver against a keyboard
+  bt-emu/               host program: an emulated MT7922 with a BLE keyboard (and with --mouse, a mouse)
+                        behind it, which QEMU attaches as a usb-redir device, so the offline tests run the
+                        real driver against a keyboard
 BtKbPkg/                C/EDK2 reference implementation (MtkBtLib, NimBLE port, BtHciProbe, BtLeScan)
 edk2/                   edk2-stable202608 (submodule)
 scripts/                build, test and QEMU helpers
@@ -66,7 +70,8 @@ scripts/qemu-driver-test.sh        # driver, offline: self-test typing, no-devic
                                    #   transfers, a lost key release, bring-up refusals, how a session ends, what
                                    #   a scan hears; and pairing in firmware: by passkey with Secure Connections
                                    #   and with legacy pairing, what is refused, a new pairing on request, the
-                                   #   bond handed to the OS
+                                   #   bond handed to the OS; keyboard layouts; a mouse, from its bond and paired
+                                   #   in firmware
                                    #   (ONLY="1 7" runs some)
 SB=1 TPM=1 scripts/qemu-driver-test.sh  # the same with Secure Boot on (test keys) and a TPM 2.0 (swtpm)
 scripts/tpm-host-test.sh           # the driver's TPM code (seal, unseal, refusals) against swtpm on the host
@@ -84,11 +89,14 @@ BT_KB_FEATURES=pairing scripts/build-rust.sh   # a driver that pairs in firmware
                                    #   bond is handed to the OS under
 scripts/bond-handoff.py keygen|open|import ...  # the OS side of that: make the key, open the hand-off, give the bond
                                    #   to BlueZ (scripts/systemd/bt-kb-handoff.service does it at boot); selftest;
-                                   #   import --like OLD-ADDRESS for a keyboard that changes its address
+                                   #   import --like OLD-ADDRESS for a keyboard that changes its address;
+                                   #   --mouse: a mouse's (BtKbMouseHandOff)
 PAIR=1 scripts/qemu-hw-boot.sh     # REAL CONTROLLER: pair the real keyboard in firmware (needs that build; costs
                                    #   the keyboard's bond with the OS until the import); FRESH=1 to pair anew
 sudo scripts/board-install.sh --pair   # REAL BOARD: ask the installed driver for a new pairing at the next boot
 sudo scripts/board-install.sh --layout hu   # REAL BOARD: the keyboard layout from the next boot (us: back to US)
+sudo scripts/board-install.sh --pair-mouse  # REAL BOARD: pair a mouse at the next boot, confirmed with Enter on the keyboard
+btlog -pointer 10                  # in the UEFI shell: what the console's pointer (a mouse) reports for 10 s
 python3 -I scripts/xkb-layouts.py  # regenerate rust/uefi-bt/src/layouts.rs from this machine's xkeyboard-config (--check)
 sudo scripts/board-install.sh      # REAL BOARD: driver + firmware image + bond to \EFI\btkb\, Driver#### entry; signs the
                                    #   driver with sbctl's db key, or DB_KEY/DB_CERT (a file or pkcs11: URI); with Secure
@@ -188,6 +196,26 @@ By default the driver types with the US layout, by key position, as UEFI firmwar
 - **The trade-off:** with a layout other than US, a setup password with keys that differ from US types differently on the Bluetooth keyboard than on a wired one.
 - **A name the build doesn't have:** US, and a warning in the log.
 - **Tested** offline (case 27: with `hu` the keys at the US positions of Y and Z, AltGr+V and Shift+3 type `z y @ +`); not yet on the board.
+
+## Mouse
+
+The driver can take one Bluetooth LE mouse next to the keyboard. It becomes a pointer device (Simple Pointer), which the firmware's console merges with any other. A graphical setup screen can use it if it reads the firmware's pointer; whether the board's setup does is untested. The UEFI shell doesn't use a pointer at all. `btlog -pointer 10` in the shell shows what arrives in 10 s.
+
+Its bond comes from where the keyboard's does:
+
+- **From Linux:** pair the mouse in Linux, then `sudo scripts/export-bond.sh ADDRESS` (a device BlueZ knows as a mouse gets `kind=mouse` in the file; `KIND=mouse` says so for one that doesn't tell), `scripts/build-rust.sh` and `sudo scripts/board-install.sh`. The build pins it as a mouse's bond, under a digest of its own, so neither can pass for the other. The driver moves it into `BtKbMouseBond`, a variable the OS can't read, and overwrites and deletes the file.
+- **In firmware:** `sudo scripts/board-install.sh --pair-mouse`. At the next boot the PC waits, and asks for a mouse in pairing mode. Once the keyboard is connected (press a key on it), the driver looks for one and names it on the screen: Enter on the keyboard pairs it, Esc doesn't. While it asks, the keyboard's keys go nowhere else. A mouse can't type a passkey, so it pairs by Just Works. The bond goes into `BtKbMousePaired`, and to Linux as the keyboard's does: encrypted to the hand-off key, in `BtKbMouseHandOff`, which `bt-kb-handoff.service` imports (`bond-handoff.py import --mouse`). One pairing per boot: with a keyboard to pair as well, the keyboard comes first and the mouse at the next boot. A mouse pairing replaces the mouse the driver had.
+
+Both devices are connected at once. The controller makes one connection at a time, so the driver waits for whichever of them isn't connected, and serves each connection to its end. Each link is encrypted with its own device's key only, and the tap drops what comes before, as for the keyboard.
+
+What is different from the keyboard:
+
+- **Just Works authenticates nothing.** Someone in radio range while the mouse pairs can pair in its place, and then click in setup. The Enter on the keyboard makes sure the user is there and wants a mouse by that name, nothing more. The same holds for a mouse paired in an OS.
+- **Not sealed to the TPM:** stage 4 covers the keyboard's bond only.
+- **Not remembered:** its report layout is discovered at the first connection of each boot (2–3 s); the keyboard's is kept in `BtKbGatt`.
+- **Only its mouse report is subscribed**, where an OS subscribes to every input report.
+- **For pairing, the mouse has to advertise as one:** appearance mouse (0x03C2), or a HID device without an appearance.
+- **Tested offline only** (cases 28 and 29): a mouse from its bond while the keyboard types, with exact movement, buttons and wheel at the console's pointer, and from NVRAM at the next boot; a mouse paired in firmware, confirmed on the keyboard, handed over, opened and written into a BlueZ key store. Not yet on the board, and never with a real mouse. A mouse that also has a USB receiver has to be on its Bluetooth channel; pairing a channel anew replaces what that channel had.
 
 ## Known risks
 
@@ -536,6 +564,9 @@ Eight runs of `PAIR=1 scripts/qemu-hw-boot.sh` with the real controller passed t
   pairing is offered. The private half of the hand-off key
   (`/etc/bt-kb/handoff.key`) opens every hand-off: it is as secret as the
   bond itself, and belongs on an encrypted root file system.
+- **A mouse pairs by Just Works** (see [Mouse](#mouse)): whoever pairs in
+  its place while the driver offers a mouse pairing can click in setup.
+  Its bond isn't sealed to the TPM either.
 - **The controller is trusted.** At the HCI an old packet looks like a new
   one; what tells them apart is the link layer's packet counter and
   integrity check, inside the controller. A controller, or a USB path to
