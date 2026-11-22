@@ -1423,7 +1423,7 @@ impl Driver {
         for report in uefi_bt::adv::reports(event) {
             p.heard.set(p.heard.get() + 1);
             let ad = uefi_bt::adv::parse_ad(report.data);
-            let Some(why) = uefi_bt::adv::why_not_pairable(&report, &ad) else { continue };
+            let Some(why) = uefi_bt::adv::why_not_pairable(&report, &ad, false) else { continue };
             if self.pairing.passed_over.len() < 8 && !self.pairing.passed_over.contains(&report.addr) {
                 self.pairing.passed_over.push(report.addr);
                 info!(
@@ -1531,6 +1531,7 @@ impl Driver {
             enc_size: 16,
             ediv: new.ediv,
             rand: u64::from_le_bytes(new.rand),
+            mouse: false,
         };
         info!(
             "paired with \"{}\" by passkey ({}): {}",

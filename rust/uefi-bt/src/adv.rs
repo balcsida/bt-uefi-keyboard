@@ -1,5 +1,6 @@
 //! What a scan hears, for pairing in firmware: LE Advertising Report
-//! events, and which advertiser is a keyboard in pairing mode.
+//! events, and which advertiser is a keyboard (or a mouse) in pairing
+//! mode.
 //!
 //! Everything here comes from the air, from whoever is in range: it is
 //! parsed defensively, names are reduced to printable ASCII before they
@@ -17,6 +18,7 @@ pub const SCAN_RSP: u8 = 0x04;
 const UUID_HID_SERVICE: u16 = 0x1812;
 const APPEARANCE_HID: u16 = 0x03C0;
 const APPEARANCE_KEYBOARD: u16 = 0x03C1;
+const APPEARANCE_MOUSE: u16 = 0x03C2;
 const FLAG_LIMITED_DISCOVERABLE: u8 = 0x01;
 const FLAG_GENERAL_DISCOVERABLE: u8 = 0x02;
 
@@ -117,26 +119,31 @@ pub fn bondable_address(addr_type: u8, addr: &[u8; 6]) -> bool {
     }
 }
 
-/// A report from a device that says it is a keyboard in pairing mode:
-/// connectable, discoverable (the user pressed its pairing button), and
-/// a HID device that is, or may be, a keyboard.
-pub fn claims_pairable_keyboard(report: &Report<'_>, ad: &AdInfo) -> bool {
+/// A report from a device that says it is a keyboard (with `mouse`, a
+/// mouse) in pairing mode: connectable, discoverable (the user pressed its
+/// pairing button), and a HID device that is, or may be, one.
+pub fn claims_pairable(report: &Report<'_>, ad: &AdInfo, mouse: bool) -> bool {
     let discoverable = ad.flags.is_some_and(|f| f & (FLAG_LIMITED_DISCOVERABLE | FLAG_GENERAL_DISCOVERABLE) != 0);
-    let keyboard = match ad.appearance {
-        Some(APPEARANCE_KEYBOARD) => true,
+    let wanted = match ad.appearance {
+        Some(APPEARANCE_KEYBOARD) => !mouse,
+        Some(APPEARANCE_MOUSE) => mouse,
         Some(APPEARANCE_HID) | None => ad.hid,
-        // A mouse, a gamepad, something else entirely.
+        // A gamepad, something else entirely.
         Some(_) => false,
     };
-    report.kind == ADV_IND && discoverable && keyboard && bondable_address(report.addr_type, &report.addr)
+    report.kind == ADV_IND && discoverable && wanted && bondable_address(report.addr_type, &report.addr)
 }
 
-/// Why an advertiser that looks like a keyboard isn't taken for one in
-/// pairing mode. `None` if it is taken, or doesn't look like a keyboard.
+pub fn claims_pairable_keyboard(report: &Report<'_>, ad: &AdInfo) -> bool {
+    claims_pairable(report, ad, false)
+}
+
+/// Why an advertiser that looks like a keyboard (a mouse) isn't taken for
+/// one in pairing mode. `None` if it is taken, or doesn't look like one.
 /// For the log: a pairing that never starts shouldn't be a riddle.
-pub fn why_not_pairable(report: &Report<'_>, ad: &AdInfo) -> Option<&'static str> {
-    let looks_like_one = ad.hid || matches!(ad.appearance, Some(APPEARANCE_HID | APPEARANCE_KEYBOARD));
-    if !looks_like_one || report.kind == SCAN_RSP || claims_pairable_keyboard(report, ad) {
+pub fn why_not_pairable(report: &Report<'_>, ad: &AdInfo, mouse: bool) -> Option<&'static str> {
+    let looks_like_one = ad.hid || matches!(ad.appearance, Some(APPEARANCE_HID | APPEARANCE_KEYBOARD | APPEARANCE_MOUSE));
+    if !looks_like_one || report.kind == SCAN_RSP || claims_pairable(report, ad, mouse) {
         return None;
     }
     Some(if report.kind != ADV_IND {
@@ -164,12 +171,23 @@ pub struct Candidate {
 #[derive(Debug, Default)]
 pub struct Candidates {
     list: Vec<Candidate>,
+    /// Mice are wanted, not keyboards.
+    mouse: bool,
 }
 
 impl Candidates {
     /// More advertisers than this aren't tracked: anyone can send as many
     /// addresses as they like.
     pub const LIMIT: usize = 8;
+
+    /// For a mouse pairing.
+    pub fn mice() -> Self {
+        Self { list: Vec::new(), mouse: true }
+    }
+
+    pub fn mouse(&self) -> bool {
+        self.mouse
+    }
 
     /// Feed one HCI event. `true` if a candidate appeared, or one got its
     /// name.
@@ -190,7 +208,7 @@ impl Candidates {
                         news = true;
                     }
                 }
-                None if claims_pairable_keyboard(&report, &ad) => {
+                None if claims_pairable(&report, &ad, self.mouse) => {
                     if self.list.len() >= Self::LIMIT {
                         // The one not heard from for longest makes room.
                         let Some(oldest) = self.list.iter().enumerate().min_by_key(|(_, c)| c.last_seen_ms).map(|(i, _)| i) else { continue };
@@ -346,7 +364,7 @@ mod tests {
         let why = |kind: u8, addr_type: u8, addr: [u8; 6], data: &[u8]| {
             let e = event(kind, addr_type, addr, data, -50);
             let r = reports(&e).next().unwrap();
-            why_not_pairable(&r, &parse_ad(r.data))
+            why_not_pairable(&r, &parse_ad(r.data), false)
         };
         // One in pairing mode is taken; a thermometer is nobody's business.
         assert_eq!(why(ADV_IND, 1, KBD, &PAIRING_AD), None);
@@ -394,5 +412,32 @@ mod tests {
         assert_eq!(c.len(), Candidates::LIMIT);
         // The latest are the ones kept.
         assert_eq!(c.best(100, 5).unwrap().addr[0], 99);
+    }
+
+    #[test]
+    fn a_mouse_in_pairing_mode() {
+        // Flags (limited discoverable), appearance mouse, HID service.
+        let mouse_ad = [2, 0x01, 0x05, 3, 0x19, 0xC2, 0x03, 3, 0x03, 0x12, 0x18];
+        let event = |ad: &[u8], addr: [u8; 6]| {
+            let mut e = vec![0x3E, 0, 0x02, 1, ADV_IND, 1];
+            e.extend_from_slice(&addr);
+            e.push(ad.len() as u8);
+            e.extend_from_slice(ad);
+            e.push(0xC4);
+            e[1] = (e.len() - 2) as u8;
+            e
+        };
+        let mut mice = Candidates::mice();
+        assert!(mice.on_event(&event(&mouse_ad, [3, 0, 0, 0, 0, 0xC0]), 10));
+        // Not a keyboard in pairing mode, for a mouse pairing; and the other way round.
+        assert!(!mice.on_event(&event(&PAIRING_AD, KBD), 20));
+        assert_eq!(mice.len(), 1);
+        let mut keyboards = Candidates::default();
+        assert!(!keyboards.on_event(&event(&mouse_ad, [3, 0, 0, 0, 0, 0xC0]), 10));
+        assert!(keyboards.on_event(&event(&PAIRING_AD, KBD), 20));
+        let e = event(&mouse_ad, [3, 0, 0, 0, 0, 0xC0]);
+        let r = reports(&e).next().unwrap();
+        assert_eq!(why_not_pairable(&r, &parse_ad(r.data), false), Some("it says it is another kind of device"));
+        assert_eq!(why_not_pairable(&r, &parse_ad(r.data), true), None);
     }
 }

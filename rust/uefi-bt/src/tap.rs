@@ -48,6 +48,14 @@ const OP_LE_ENABLE_ENCRYPTION: u16 = 0x2019;
 const OP_LE_LTK_REQUEST_REPLY: u16 = 0x201A;
 const CID_SMP: u16 = 0x0006;
 
+/// The devices the driver serves, each with its bond and its link: a
+/// keyboard and a mouse. Each has its own [`LinkTap`]; the [`LinkGuard`]
+/// keeps their keys apart.
+pub type Slot = usize;
+pub const KEYBOARD: Slot = 0;
+pub const MOUSE: Slot = 1;
+pub const SLOTS: usize = 2;
+
 /// What the host stack (TrouBLE) holds in place of the link key. The guard
 /// puts the real key into LE Enable Encryption on its way to the
 /// controller ([`LinkGuard::allow_command`]), so the host stack's memory,
@@ -253,9 +261,16 @@ impl SmpFilter {
 /// tap (what the controller reports). Both run at TPL_CALLBACK, one after
 /// the other, so cells are enough.
 pub struct LinkGuard {
-    key: RefCell<BondKey>,
-    /// The connection last given LE Enable Encryption with the bonded key.
-    bonded_start: Cell<Option<u16>>,
+    /// Each device's bond.
+    keys: RefCell<[BondKey; SLOTS]>,
+    /// Each device's connection, as its tap saw it come up
+    /// ([`LinkGuard::bind`]). A bond's key goes into LE Enable Encryption
+    /// on that connection only: Secure Connections bonds all have EDIV and
+    /// Rand 0, so they can't tell the devices apart.
+    bound: [Cell<Option<u16>>; SLOTS],
+    /// Per device: the connection last given LE Enable Encryption with its
+    /// bonded key.
+    bonded_start: [Cell<Option<u16>>; SLOTS],
     /// The connection a pairing is under way on, if any.
     pairing: Cell<Option<u16>>,
     /// ... and it was given LE Enable Encryption with the pairing's key.
@@ -268,10 +283,12 @@ pub struct LinkGuard {
 }
 
 impl LinkGuard {
+    /// `key`: the keyboard's bond; the mouse's comes with [`LinkGuard::set_key`].
     pub fn new(key: BondKey) -> Self {
         Self {
-            key: RefCell::new(key),
-            bonded_start: Cell::new(None),
+            keys: RefCell::new([key, BondKey::none()]),
+            bound: [const { Cell::new(None) }; SLOTS],
+            bonded_start: [const { Cell::new(None) }; SLOTS],
             pairing: Cell::new(None),
             pairing_start: Cell::new(None),
             closing: Cell::new(None),
@@ -290,17 +307,40 @@ impl LinkGuard {
                 self.closing.set(Some(u16::from_le_bytes([h0, h1]) & 0x0FFF));
             }
         }
-        let key = self.key.borrow();
-        let why = match check_command(cmd, &key) {
+        let handle = match *cmd {
+            [lo, hi, _, h0, h1, ..] if u16::from_le_bytes([lo, hi]) == OP_LE_ENABLE_ENCRYPTION => Some(u16::from_le_bytes([h0, h1]) & 0x0FFF),
+            _ => None,
+        };
+        let keys = self.keys.borrow();
+        // The device whose connection this is, if it is one's: its bond is
+        // the only one that counts.
+        let bound = handle.and_then(|h| (0..SLOTS).find(|&s| self.bound[s].get() == Some(h)));
+        // On a pairing link the host stack may first try the bond it has
+        // for the address (a bonded device paired again): that bond's key
+        // goes in, as on its own link, but it never counts as the pairing's.
+        let slot = bound.or_else(|| {
+            (handle.is_some() && handle == self.pairing.get())
+                .then(|| (0..SLOTS).find(|&s| matches!(check_command(cmd, &keys[s]), CommandCheck::BondedEncryption { .. })))
+                .flatten()
+        });
+        let none = BondKey::none();
+        let key = slot.map_or(&none, |s| &keys[s]);
+        let stand_in = cmd.get(15..31) == Some(&STAND_IN_LTK[..]);
+        let why = match check_command(cmd, key) {
             CommandCheck::Pass => return true,
             CommandCheck::BondedEncryption { handle } => {
                 cmd[15..31].copy_from_slice(&key.ltk);
-                self.bonded_start.set(Some(handle));
+                if let Some(s) = bound {
+                    self.bonded_start[s].set(Some(handle));
+                }
                 return true;
             }
             // A pairing's key, as the host stack made it: once per
-            // pairing link.
-            CommandCheck::OtherEncryption { handle } if self.pairing.get() == Some(handle) && self.pairing_start.get().is_none() => {
+            // pairing link, and never the stand-in (that is a bond's, and
+            // public).
+            CommandCheck::OtherEncryption { handle }
+                if self.pairing.get() == Some(handle) && self.pairing_start.get().is_none() && !stand_in =>
+            {
                 self.pairing_start.set(Some(handle));
                 return true;
             }
@@ -317,8 +357,15 @@ impl LinkGuard {
         self.smp_out.borrow_mut().pass_on(packet, self.pairing.get())
     }
 
-    pub fn bonded_start(&self) -> Option<u16> {
-        self.bonded_start.get()
+    /// The connection last given LE Enable Encryption with `slot`'s key.
+    pub fn bonded_start(&self, slot: Slot) -> Option<u16> {
+        self.bonded_start[slot].get()
+    }
+
+    /// `slot`'s device is on this connection (its tap saw it connect, or
+    /// accepted a pairing on it).
+    pub fn bind(&self, slot: Slot, handle: u16) {
+        self.bound[slot].set(Some(handle));
     }
 
     /// A pairing is under way on this connection (the tap says so when
@@ -365,17 +412,22 @@ impl LinkGuard {
         self.closing.get()
     }
 
-    /// The bond a pairing ended in: from now on the only key. (The old
-    /// one is wiped as it goes.)
-    pub fn set_key(&self, key: BondKey) {
-        *self.key.borrow_mut() = key;
+    /// `slot`'s bond from now on: the one a pairing ended in, or the
+    /// mouse's at the start. (The old one is wiped as it goes.)
+    pub fn set_key(&self, slot: Slot, key: BondKey) {
+        self.keys.borrow_mut()[slot] = key;
     }
 
     /// A connection began or ended: an earlier bonded start for its
     /// handle no longer counts, nor does a pairing on it.
     pub fn forget(&self, handle: u16) {
-        if self.bonded_start.get() == Some(handle) {
-            self.bonded_start.set(None);
+        for s in 0..SLOTS {
+            if self.bound[s].get() == Some(handle) {
+                self.bound[s].set(None);
+            }
+            if self.bonded_start[s].get() == Some(handle) {
+                self.bonded_start[s].set(None);
+            }
         }
         if self.pairing.get() == Some(handle) {
             self.pairing.set(None);
@@ -396,9 +448,11 @@ impl LinkGuard {
         self.smp_out.borrow().dropped
     }
 
-    /// Overwrite the key; no encryption can be started afterwards.
+    /// Overwrite the keys; no encryption can be started afterwards.
     pub fn wipe(&self) {
-        self.key.borrow_mut().wipe();
+        for key in self.keys.borrow_mut().iter_mut() {
+            key.wipe();
+        }
     }
 }
 
@@ -469,7 +523,9 @@ enum PairingLink {
 
 /// The driver's view of the link to the bonded keyboard, from raw HCI.
 pub struct LinkTap {
-    /// The bonded keyboard (address, random); none before a first pairing.
+    /// Which of the devices this tap is for.
+    slot: Slot,
+    /// The bonded device (address, random); none before a first pairing.
     peer: Option<([u8; 6], bool)>,
     /// The device the driver is about to pair with.
     candidate: Option<([u8; 6], bool)>,
@@ -497,6 +553,7 @@ impl LinkTap {
     /// until a pairing is accepted.
     pub fn unpaired(replay_unencrypted: bool) -> Self {
         Self {
+            slot: KEYBOARD,
             peer: None,
             candidate: None,
             pairing: None,
@@ -509,7 +566,16 @@ impl LinkTap {
         }
     }
 
-    /// The bonded keyboard: address (least significant byte first) and
+    /// For another device than the keyboard.
+    pub fn for_slot(self, slot: Slot) -> Self {
+        Self { slot, ..self }
+    }
+
+    pub fn slot(&self) -> Slot {
+        self.slot
+    }
+
+    /// The bonded device: address (least significant byte first) and
     /// whether it is a random one.
     pub fn peer(&self) -> Option<([u8; 6], bool)> {
         self.peer
@@ -541,7 +607,10 @@ impl LinkTap {
         self.peer = self.candidate.take();
         self.pairing = None;
         self.encrypted = true;
-        guard.set_key(key);
+        guard.set_key(self.slot, key);
+        if let Some(conn) = self.conn {
+            guard.bind(self.slot, conn);
+        }
         true
     }
 
@@ -578,6 +647,7 @@ impl LinkTap {
             LinkEvent::Connected { handle, peer, peer_random, central } if central && self.peer == Some((peer, peer_random)) => {
                 self.reset(Some(handle));
                 guard.forget(handle);
+                guard.bind(self.slot, handle);
                 Some(TapEvent::Connected { handle })
             }
             LinkEvent::Connected { .. } => None,
@@ -592,7 +662,7 @@ impl LinkTap {
                         self.pairing = Some(PairingLink::Encrypted);
                         Some(TapEvent::PairingEncrypted { handle, v2 })
                     }
-                    None if guard.bonded_start() == Some(handle) => {
+                    None if guard.bonded_start(self.slot) == Some(handle) => {
                         self.encrypted = true;
                         Some(TapEvent::Encrypted { handle, v2, dropped: core::mem::take(&mut self.dropped_unencrypted) })
                     }
@@ -731,6 +801,9 @@ mod tests {
     #[test]
     fn the_guard_puts_the_real_key_in() {
         let guard = LinkGuard::new(key());
+        // Only on the device's own connection, which its tap binds.
+        assert!(!guard.allow_command(&mut enable_encryption(H, &key())));
+        guard.bind(KEYBOARD, H);
         let mut cmd = enable_encryption(H, &key());
         assert!(guard.allow_command(&mut cmd));
         assert_eq!(cmd, enable_encryption_with(H, &key(), &key().ltk));
@@ -846,7 +919,7 @@ mod tests {
     fn a_bonded_start_doesnt_outlive_its_connection() {
         let (mut tap, guard) = ready(false);
         assert_eq!(tap.on_event(&disconnected(H, 0x13), &guard), Some(TapEvent::Disconnected { handle: H, reason: 0x13, dropped: 0 }));
-        assert_eq!(guard.bonded_start(), None);
+        assert_eq!(guard.bonded_start(KEYBOARD), None);
         // The controller reuses the handle for the next connection: its
         // encryption needs its own bonded start.
         tap.on_event(&connected(H, 0, 1, PEER), &guard);
@@ -997,6 +1070,55 @@ mod tests {
     }
 
     #[test]
+    fn each_device_gets_its_own_key_on_its_own_link() {
+        // Two Secure Connections bonds: EDIV and Rand are 0 in both, so only
+        // the connection tells them apart.
+        let kb = BondKey::new(0, [0; 8], [0xA1; 16]);
+        let mouse = BondKey::new(0, [0; 8], [0xB2; 16]);
+        let guard = LinkGuard::new(BondKey::new(0, [0; 8], [0xA1; 16]));
+        guard.set_key(MOUSE, BondKey::new(0, [0; 8], [0xB2; 16]));
+        let mut kb_tap = LinkTap::new(PEER, true, false);
+        let mut mouse_tap = LinkTap::new(OTHER, true, false).for_slot(MOUSE);
+        let (k, m) = (H, H + 1);
+        for e in [connected(k, 0, 1, PEER), connected(m, 0, 1, OTHER)] {
+            kb_tap.on_event(&e, &guard);
+            mouse_tap.on_event(&e, &guard);
+        }
+        assert_eq!((kb_tap.conn(), mouse_tap.conn()), (Some(k), Some(m)));
+        let mut on_k = enable_encryption(k, &kb);
+        let mut on_m = enable_encryption(m, &mouse);
+        assert!(guard.allow_command(&mut on_k) && guard.allow_command(&mut on_m));
+        assert_eq!((&on_k[15..31], &on_m[15..31]), (&kb.ltk[..], &mouse.ltk[..]));
+        assert_eq!((guard.bonded_start(KEYBOARD), guard.bonded_start(MOUSE)), (Some(k), Some(m)));
+        // Each tap trusts its own link's encryption only.
+        assert_eq!(kb_tap.on_event(&enc_change(0, m, 1), &guard), None);
+        assert_eq!(mouse_tap.on_event(&enc_change(0, m, 1), &guard), Some(TapEvent::Encrypted { handle: m, v2: false, dropped: 0 }));
+        assert_eq!(kb_tap.on_event(&enc_change(0, k, 1), &guard), Some(TapEvent::Encrypted { handle: k, v2: false, dropped: 0 }));
+        // A connection no tap took gets no key at all.
+        assert!(!guard.allow_command(&mut enable_encryption(H + 2, &kb)));
+        // The mouse's link going doesn't touch the keyboard's.
+        mouse_tap.on_event(&disconnected(m, 0x13), &guard);
+        kb_tap.on_event(&disconnected(m, 0x13), &guard);
+        assert_eq!((guard.bonded_start(KEYBOARD), guard.bonded_start(MOUSE)), (Some(k), None));
+        assert!(!guard.allow_command(&mut enable_encryption(m, &mouse)));
+        assert!(kb_tap.encrypted() && !mouse_tap.encrypted());
+    }
+
+    #[test]
+    fn the_stand_in_is_never_a_pairings_key() {
+        // Whoever knows the stand-in (it is in this file) could finish an
+        // encryption with it; on a pairing link that must not count.
+        let guard = LinkGuard::new(BondKey::none());
+        let mut tap = LinkTap::unpaired(false);
+        tap.set_candidate(Some((OTHER, true)));
+        assert_eq!(tap.on_event(&connected(H, 0, 1, OTHER), &guard), Some(TapEvent::PairingConnected { handle: H }));
+        let fake = BondKey::new(0, [0; 8], [0; 16]);
+        assert!(!guard.allow_command(&mut enable_encryption(H, &fake)));
+        assert_eq!(guard.pairing_start(), None);
+        assert_eq!(tap.on_event(&enc_change(0, H, 1), &guard), Some(TapEvent::Untrusted { handle: H }));
+    }
+
+    #[test]
     fn pairing_a_bonded_keyboard_again_doesnt_use_its_old_key() {
         let (mut tap, guard) = ready(false);
         tap.on_event(&disconnected(H, 0x13), &guard);
@@ -1113,6 +1235,6 @@ mod tests {
         // Not even the zeros the wipe left behind.
         assert!(!guard.allow_command(&mut enable_encryption(H, &BondKey::new(0, [0; 8], [0; 16]))));
         assert_eq!(guard.refused().0, 2);
-        assert_eq!(guard.bonded_start(), None);
+        assert_eq!(guard.bonded_start(KEYBOARD), None);
     }
 }

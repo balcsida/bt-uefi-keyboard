@@ -31,6 +31,9 @@ pub const RECORD_VERSION: u8 = 1;
 pub const RECORD_LEN: usize = 42;
 /// Hashed before the record, so a bond digest can't stand for anything else.
 const DIGEST_DOMAIN: &[u8] = b"bt-kb-dxe bond v1\0";
+/// A mouse's bond: pinned as a mouse's, it can't pass for a keyboard's,
+/// nor a keyboard's for it.
+const MOUSE_DIGEST_DOMAIN: &[u8] = b"bt-kb-dxe mouse bond v1\0";
 
 pub struct ExportedBond {
     /// Keyboard address, least significant byte first (HCI order).
@@ -46,6 +49,9 @@ pub struct ExportedBond {
     pub enc_size: u8,
     pub ediv: u16,
     pub rand: u64,
+    /// A mouse's bond (`kind=mouse` in the file), not a keyboard's. Not in
+    /// the record: the variable a record is kept in says which it is.
+    pub mouse: bool,
 }
 
 /// Every way a bond goes away wipes its key, early returns included.
@@ -122,6 +128,11 @@ impl ExportedBond {
             enc_size: get("enc_size")?.parse().map_err(|_| BondError::Invalid("enc_size"))?,
             ediv: get("ediv")?.parse().map_err(|_| BondError::Invalid("ediv"))?,
             rand: get("rand")?.parse().map_err(|_| BondError::Invalid("rand"))?,
+            mouse: match get("kind") {
+                Err(_) | Ok("keyboard") => false,
+                Ok("mouse") => true,
+                Ok(_) => return Err(BondError::Invalid("kind")),
+            },
         })
     }
 
@@ -168,6 +179,7 @@ impl ExportedBond {
             enc_size: r[31],
             ediv: u16::from_le_bytes([r[32], r[33]]),
             rand: u64::from_le_bytes(r[34..42].try_into().map_err(|_| BondError::Invalid("record"))?),
+            mouse: false,
         };
         bond.peer.copy_from_slice(&r[1..7]);
         bond.adapter.copy_from_slice(&r[8..14]);
@@ -181,7 +193,7 @@ impl ExportedBond {
         use sha2::Digest;
         let mut record = self.record();
         let mut h = sha2::Sha256::new();
-        h.update(DIGEST_DOMAIN);
+        h.update(if self.mouse { MOUSE_DIGEST_DOMAIN } else { DIGEST_DOMAIN });
         h.update(record);
         wipe_bytes(&mut record);
         h.finalize().into()
@@ -231,6 +243,8 @@ mod tests {
     /// SHA-256 of the domain tag and SAMPLE's record, as computed by
     /// `scripts/bond-digest.py` (the two must agree).
     const DIGEST_OF_SAMPLE: &str = "e668fd2ee2a48162567b05a3c0f4c40347e473c0fcfa34dacc6238701596cffd";
+    /// The same, with kind=mouse (from scripts/bond-digest.py).
+    const DIGEST_OF_SAMPLE_AS_MOUSE: &str = "809bf63b215b07e754e532d11a08e414994634731538a9f90e496a9a7fcd2f68";
 
     const SAMPLE: &str = "# BlueZ bond for C0:00:00:00:00:01, exported for a test
 peer=C0:00:00:00:00:01
@@ -288,6 +302,15 @@ irk=00112233445566778899AABBCCDDEEFF
         let mut other = ExportedBond::parse(SAMPLE).unwrap();
         other.rand += 1;
         assert_ne!(other.digest(), bond.digest());
+        // A mouse's bond: the same record, another digest (as
+        // scripts/bond-digest.py computes it for SAMPLE with kind=mouse).
+        let mouse = ExportedBond::parse(&std::format!("{SAMPLE}kind=mouse\n")).unwrap();
+        assert!(mouse.mouse && !bond.mouse);
+        assert_eq!(mouse.record(), record);
+        let hex: std::string::String = mouse.digest().iter().map(|b| std::format!("{b:02x}")).collect();
+        assert_eq!(hex, DIGEST_OF_SAMPLE_AS_MOUSE);
+        assert!(ExportedBond::parse(&std::format!("{SAMPLE}kind=keyboard\n")).is_ok_and(|b| !b.mouse));
+        assert_eq!(ExportedBond::parse(&std::format!("{SAMPLE}kind=trackball\n")).err(), Some(BondError::Invalid("kind")));
     }
 
     #[test]

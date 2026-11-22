@@ -26,6 +26,15 @@ import struct
 import sys
 
 DOMAIN = b"bt-kb-dxe bond v1\0"
+MOUSE_DOMAIN = b"bt-kb-dxe mouse bond v1\0"
+
+
+def domain(fields):
+    """A mouse's bond (kind=mouse) is pinned under a domain of its own."""
+    kind = fields.get("kind", "keyboard")
+    if kind not in ("keyboard", "mouse"):
+        raise ValueError(f"unknown kind {kind!r}")
+    return MOUSE_DOMAIN if kind == "mouse" else DOMAIN
 
 
 def addr(text):
@@ -76,7 +85,8 @@ def main(paths):
         return 2
     for path in paths:
         with open(path, encoding="ascii") as f:
-            print(hashlib.sha256(DOMAIN + record(parse(f.read()))).hexdigest())
+            fields = parse(f.read())
+            print(hashlib.sha256(domain(fields) + record(fields)).hexdigest())
     return 0
 
 

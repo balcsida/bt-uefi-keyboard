@@ -1,13 +1,16 @@
 //! Just enough of a HID report descriptor parser to find a keyboard's input
-//! report: where the modifier byte is and where the pressed keys are (an
-//! array of usages, or a bitmap with one bit per key).
+//! report (where the modifier byte is and where the pressed keys are: an
+//! array of usages, or a bitmap with one bit per key) and a mouse's
+//! (buttons, relative X and Y, wheel).
 //!
 //! In HID over GATT (report protocol), each Report characteristic carries
 //! one report without its report ID byte, so offsets here exclude it.
 
 use alloc::vec::Vec;
 
+const PAGE_GENERIC_DESKTOP: u16 = 0x01;
 const PAGE_KEYBOARD: u16 = 0x07;
+const PAGE_BUTTON: u16 = 0x09;
 const MAX_REPORT_IDS: usize = 16;
 
 /// Where the pressed keys are.
@@ -70,14 +73,48 @@ impl Positions {
     }
 }
 
-/// Parse `descriptor` and return the first input report with keyboard keys.
-pub fn find_keyboard_report(descriptor: &[u8]) -> Option<KeyboardReport> {
+/// One Input main item, as the walk meets it.
+struct Input<'a> {
+    id: Option<u8>,
+    /// Where it starts in its report.
+    bit: usize,
+    size: usize,
+    count: usize,
+    page: u16,
+    locals: &'a Locals,
+    flags: u32,
+}
+
+impl Input<'_> {
+    fn constant(&self) -> bool {
+        self.flags & 0x01 != 0
+    }
+    fn variable(&self) -> bool {
+        self.flags & 0x02 != 0
+    }
+    fn relative(&self) -> bool {
+        self.flags & 0x04 != 0
+    }
+    /// Field `k`'s usage and its page: from a range, or from the list,
+    /// whose last usage stands for the fields beyond it.
+    fn usage(&self, k: usize) -> Option<(u16, u16)> {
+        let usage = match self.locals.usage_min {
+            Some(min) => min + k as u32,
+            None => *self.locals.usages.get(k).or(self.locals.usages.last())?,
+        };
+        let page = if usage > 0xFFFF { (usage >> 16) as u16 } else { self.page };
+        Some((page, usage as u16))
+    }
+}
+
+/// Walk `descriptor`, giving `f` every Input item. The result is each
+/// report's size in bits, by report ID; `None` if the descriptor is cut
+/// short or has more report IDs than this keeps track of.
+fn walk(descriptor: &[u8], mut f: impl FnMut(&Input)) -> Option<Vec<(Option<u8>, usize)>> {
     let mut globals = Globals::default();
     let mut stack: Vec<Globals> = Vec::new();
     let mut locals = Locals::default();
     let mut positions = Positions(Vec::new());
-    let mut found: Vec<KeyboardReport> = Vec::new();
-    let mut modifiers: Vec<(Option<u8>, usize)> = Vec::new();
 
     let mut i = 0;
     while i < descriptor.len() {
@@ -101,34 +138,17 @@ pub fn find_keyboard_report(descriptor: &[u8]) -> Option<KeyboardReport> {
             0 => {
                 if prefix >> 4 == 0x8 {
                     let id = globals.report_id;
-                    let width = globals.report_size * globals.report_count;
                     let bit = *positions.get(id);
-                    let constant = value & 0x01 != 0;
-                    let variable = value & 0x02 != 0;
-                    if !constant {
-                        if let Some((page, usage)) = locals.first(globals.usage_page) {
-                            if page == PAGE_KEYBOARD {
-                                if variable && usage == 0xE0 && globals.report_size == 1 {
-                                    modifiers.push((id, bit));
-                                } else if variable && globals.report_size == 1 {
-                                    found.push(KeyboardReport {
-                                        report_id: id,
-                                        modifiers_bit: None,
-                                        keys: KeyField::Bitmap { bit, first_usage: usage, count: globals.report_count },
-                                        bits: 0,
-                                    });
-                                } else if !variable {
-                                    found.push(KeyboardReport {
-                                        report_id: id,
-                                        modifiers_bit: None,
-                                        keys: KeyField::Array { bit, count: globals.report_count, size: globals.report_size },
-                                        bits: 0,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    *positions.get(id) = bit + width;
+                    f(&Input {
+                        id,
+                        bit,
+                        size: globals.report_size,
+                        count: globals.report_count,
+                        page: globals.usage_page,
+                        locals: &locals,
+                        flags: value,
+                    });
+                    *positions.get(id) = bit + globals.report_size * globals.report_count;
                 }
                 locals = Locals::default();
             }
@@ -155,11 +175,121 @@ pub fn find_keyboard_report(descriptor: &[u8]) -> Option<KeyboardReport> {
             return None;
         }
     }
+    Some(positions.0)
+}
 
+/// Parse `descriptor` and return the first input report with keyboard keys.
+pub fn find_keyboard_report(descriptor: &[u8]) -> Option<KeyboardReport> {
+    let mut found: Vec<KeyboardReport> = Vec::new();
+    let mut modifiers: Vec<(Option<u8>, usize)> = Vec::new();
+    let sizes = walk(descriptor, |input| {
+        let Some((PAGE_KEYBOARD, usage)) = input.locals.first(input.page).filter(|_| !input.constant()) else { return };
+        let (id, bit) = (input.id, input.bit);
+        if input.variable() && usage == 0xE0 && input.size == 1 {
+            modifiers.push((id, bit));
+        } else if input.variable() && input.size == 1 {
+            let keys = KeyField::Bitmap { bit, first_usage: usage, count: input.count };
+            found.push(KeyboardReport { report_id: id, modifiers_bit: None, keys, bits: 0 });
+        } else if !input.variable() {
+            let keys = KeyField::Array { bit, count: input.count, size: input.size };
+            found.push(KeyboardReport { report_id: id, modifiers_bit: None, keys, bits: 0 });
+        }
+    })?;
     let mut report = *found.first()?;
     report.modifiers_bit = modifiers.iter().find(|(id, _)| *id == report.report_id).map(|(_, bit)| *bit);
-    report.bits = positions.0.iter().find(|(id, _)| *id == report.report_id).map(|(_, bits)| *bits).unwrap_or(0);
+    report.bits = sizes.iter().find(|(id, _)| *id == report.report_id).map(|(_, bits)| *bits).unwrap_or(0);
     Some(report)
+}
+
+/// Where a value is in a report: its first bit, and how many bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Field {
+    pub bit: usize,
+    pub size: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseReport {
+    /// `None` if the descriptor uses no report IDs.
+    pub report_id: Option<u8>,
+    /// The first button's bit (button 1, the left one) and how many
+    /// buttons, one bit each.
+    pub buttons: Option<(usize, usize)>,
+    /// Relative movement, signed.
+    pub x: Field,
+    pub y: Field,
+    pub wheel: Option<Field>,
+}
+
+/// What one mouse report says.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Pointing {
+    /// Bit n: button n + 1 is held.
+    pub buttons: u32,
+    pub dx: i32,
+    pub dy: i32,
+    pub wheel: i32,
+}
+
+/// Parse `descriptor` and return the first input report with relative X
+/// and Y: a mouse's (absolute ones are a tablet's or a touch screen's).
+pub fn find_mouse_report(descriptor: &[u8]) -> Option<MouseReport> {
+    #[derive(Clone, Copy)]
+    struct Partial {
+        id: Option<u8>,
+        buttons: Option<(usize, usize)>,
+        x: Option<Field>,
+        y: Option<Field>,
+        wheel: Option<Field>,
+    }
+    let mut partial: Vec<Partial> = Vec::new();
+    walk(descriptor, |input| {
+        if input.constant() || !input.variable() {
+            return;
+        }
+        let index = partial.iter().position(|p| p.id == input.id).unwrap_or_else(|| {
+            partial.push(Partial { id: input.id, buttons: None, x: None, y: None, wheel: None });
+            partial.len() - 1
+        });
+        let p = &mut partial[index];
+        for k in 0..input.count {
+            let Some((page, usage)) = input.usage(k) else { break };
+            let field = Some(Field { bit: input.bit + k * input.size, size: input.size });
+            match (page, usage) {
+                (PAGE_BUTTON, _) if input.size == 1 => {
+                    p.buttons = p.buttons.or(Some((input.bit, input.count)));
+                    break;
+                }
+                (PAGE_GENERIC_DESKTOP, 0x30) if input.relative() => p.x = p.x.or(field),
+                (PAGE_GENERIC_DESKTOP, 0x31) if input.relative() => p.y = p.y.or(field),
+                (PAGE_GENERIC_DESKTOP, 0x38) if input.relative() => p.wheel = p.wheel.or(field),
+                _ => {}
+            }
+        }
+    })?;
+    let p = partial.iter().find(|p| p.x.is_some() && p.y.is_some())?;
+    Some(MouseReport { report_id: p.id, buttons: p.buttons, x: p.x?, y: p.y?, wheel: p.wheel })
+}
+
+impl MouseReport {
+    pub fn decode(&self, report: &[u8]) -> Option<Pointing> {
+        let signed = |f: Field| -> Option<i32> {
+            let shift = 32 - f.size.clamp(1, 32);
+            Some(((bits_at(report, f.bit, f.size)? << shift) as i32) >> shift)
+        };
+        Some(Pointing {
+            buttons: match self.buttons {
+                Some((bit, count)) => bits_at(report, bit, count.min(32))?,
+                None => 0,
+            },
+            dx: signed(self.x)?,
+            dy: signed(self.y)?,
+            wheel: match self.wheel {
+                Some(f) => signed(f)?,
+                None => 0,
+            },
+        })
+    }
 }
 
 fn bits_at(data: &[u8], bit: usize, size: usize) -> Option<u32> {
@@ -269,6 +399,53 @@ mod tests {
         data[1] = 0x10;
         let (mods, keys) = report.decode(&data).unwrap();
         assert_eq!((mods, keys), (0x20, std::vec![0x04]));
+    }
+
+    /// bt-emu's mouse: ID 1, 5 buttons, X and Y as 16 bits, an 8-bit wheel.
+    const EMU_MOUSE: &[u8] = &[
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00,
+        0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31,
+        0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08,
+        0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
+    ];
+
+    #[test]
+    fn a_mouse_report() {
+        let m = find_mouse_report(EMU_MOUSE).unwrap();
+        assert_eq!(m.report_id, Some(1));
+        assert_eq!(m.buttons, Some((0, 5)));
+        assert_eq!((m.x, m.y, m.wheel), (Field { bit: 8, size: 16 }, Field { bit: 24, size: 16 }, Some(Field { bit: 40, size: 8 })));
+        // Left button, 10 right, 5 up, the wheel one notch towards the user.
+        assert_eq!(m.decode(&[0x01, 0x0A, 0x00, 0xFB, 0xFF, 0xFF]), Some(Pointing { buttons: 1, dx: 10, dy: -5, wheel: -1 }));
+        assert_eq!(m.decode(&[0x01, 0x0A, 0x00]), None);
+        // No mouse in a keyboard's descriptor, nor in buttons without X and Y.
+        assert_eq!(find_mouse_report(BOOT_LIKE), None);
+        let buttons_only = [0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02];
+        assert_eq!(find_mouse_report(&buttons_only), None);
+    }
+
+    #[test]
+    fn a_mouse_with_twelve_bit_movement_after_a_keyboard() {
+        // As Logitech's tend to be: a keyboard collection first (ID 1),
+        // then the mouse (ID 2) with 16 buttons, X and Y in 12 bits each,
+        // a wheel, and AC Pan on the consumer page (not used).
+        let descriptor = [
+            0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+            0x75, 0x08, 0x95, 0x06, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0, // keyboard, ID 1
+            0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x95, 0x10,
+            0x75, 0x01, 0x81, 0x02, // 16 buttons
+            0x05, 0x01, 0x16, 0x01, 0xF8, 0x26, 0xFF, 0x07, 0x75, 0x0C, 0x95, 0x02, 0x09, 0x30, 0x09, 0x31, 0x81, 0x06, // X, Y
+            0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x09, 0x38, 0x81, 0x06, // wheel
+            0x05, 0x0C, 0x0A, 0x38, 0x02, 0x95, 0x01, 0x81, 0x06, // AC Pan
+            0xC0, 0xC0,
+        ];
+        let m = find_mouse_report(&descriptor).unwrap();
+        assert_eq!((m.report_id, m.buttons), (Some(2), Some((0, 16))));
+        assert_eq!((m.x, m.y, m.wheel), (Field { bit: 16, size: 12 }, Field { bit: 28, size: 12 }, Some(Field { bit: 40, size: 8 })));
+        // Right button; x -1, y +2 (0xFFF | 0x002 << 12); wheel +1.
+        assert_eq!(m.decode(&[0x02, 0x00, 0xFF, 0x2F, 0x00, 0x01, 0x00]), Some(Pointing { buttons: 2, dx: -1, dy: 2, wheel: 1 }));
+        // The keyboard is still found in it, unshifted by the mouse.
+        assert_eq!(find_keyboard_report(&descriptor).map(|k| (k.report_id, k.keys)), Some((Some(1), KeyField::Array { bit: 8, count: 6, size: 8 })));
     }
 
     #[test]
