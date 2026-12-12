@@ -1785,7 +1785,7 @@ impl Driver {
             if n.attribute == layout.input {
                 self.key_report(layout, n.value, now);
             } else {
-                self.other_report(n.attribute, n.value);
+                self.other_report(n.attribute, n.value, now);
             }
         }
     }
@@ -1869,7 +1869,7 @@ impl Driver {
             if attribute == layout.input {
                 self.key_report(layout, &value, now);
             } else {
-                self.other_report(attribute, &value);
+                self.other_report(attribute, &value, now);
             }
         }
         if replay.overflowed {
@@ -1882,10 +1882,25 @@ impl Driver {
     }
 
     /// A notification that isn't the keyboard report (battery level, media
-    /// keys, vendor reports): ignored, but the first few per handle are
-    /// logged, since some keyboards send F-keys as media keys.
-    fn other_report(&mut self, attribute: u16, value: &[u8]) {
+    /// keys, vendor reports): a media key of the F-row types its F-key
+    /// (`keymap::media_f_key`); the rest is ignored, but the first few per
+    /// handle are logged, since some keyboards send F-keys as media keys.
+    fn other_report(&mut self, attribute: u16, value: &[u8], now: u64) {
         const PER_HANDLE: u8 = 3;
+        // shortcut: any 2-byte report is taken for the Microsoft keyboard's
+        // media report (one 12-bit consumer usage); read the report map if
+        // another keyboard sends something else in 2 bytes.
+        if let [lo, hi] = *value {
+            if let Some(key) = uefi_bt::keymap::media_f_key(u16::from_le_bytes([lo, hi]) & 0xFFF) {
+                if now < self.shared.stale_until.get() {
+                    self.link.stale_dropped += 1;
+                    return;
+                }
+                let event = KeyEvent::Key { key, modifiers: self.keyboard.modifiers(), toggles: self.keyboard.toggles, repeat: false };
+                deliver(self.shared, event);
+                return;
+            }
+        }
         let logged = match self.other_reports.iter_mut().find(|(h, _)| *h == attribute) {
             Some((_, n)) => n,
             None => {

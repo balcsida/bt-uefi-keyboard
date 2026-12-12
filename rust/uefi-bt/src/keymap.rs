@@ -252,6 +252,35 @@ pub fn translate(usage: u16, modifiers: u8, toggles: Toggles, layout: &Layout) -
     })
 }
 
+/// The F-row of the Microsoft Ergonomic Keyboard with its Fn lock in media
+/// mode (measured on Dec 12): F1–F8 send these consumer usages (Mute,
+/// Volume Down and Up, Previous, Play/Pause, Next, Brightness Down and Up).
+/// Firmware has no use for media keys, so they type their F-key: a boot
+/// hotkey (F2 setup, F11 boot menu) works in either mode.
+/// shortcut: one keyboard's F-row, for any keyboard; a keyboard with a
+/// volume knob would type F2 and F3 with it.
+const MEDIA_F_ROW: [u16; 8] = [0xE2, 0xEA, 0xE9, 0xB6, 0xCD, 0xB5, 0x70, 0x6F];
+
+/// The F-key a media key (consumer usage) of that F-row stands for.
+pub fn media_f_key(usage: u16) -> Option<Key> {
+    MEDIA_F_ROW.iter().position(|&u| u == usage).map(|i| Key::sc(scan::F1 + i as u16))
+}
+
+/// F9–F12 of that F-row in media mode: Windows-key shortcuts, as keyboard
+/// reports with exactly these modifiers held.
+fn media_f_shortcut(usage: u16, modifiers: u8) -> Option<Key> {
+    use modifier::{LGUI, RCTRL, RSHIFT};
+    const F21: u16 = 0x70;
+    const TAB: u16 = 0x2B;
+    Some(Key::sc(match (usage, modifiers) {
+        (F21, m) if m == LGUI | RSHIFT => scan::F1 + 8,
+        (TAB, LGUI) => scan::F10,
+        (F21, m) if m == LGUI | RCTRL => scan::F11,
+        (F21, LGUI) => scan::F12,
+        _ => return None,
+    }))
+}
+
 /// Usage and Shift for a printable ASCII character on a US layout; for
 /// typing text in tests and the driver's self-test.
 pub fn usage_for_ascii(c: char) -> Option<(u16, bool)> {
@@ -362,7 +391,13 @@ impl KeyboardState {
                     pressed = true;
                 }
                 _ => {
-                    if let Some(key) = translate(usage, modifiers, self.toggles, self.layout.unwrap_or_else(us)) {
+                    // A media-mode F-key comes without the Windows key and the
+                    // rest: a firmware may want its hotkey without modifiers.
+                    let (key, modifiers) = match media_f_shortcut(usage, modifiers) {
+                        Some(key) => (Some(key), 0),
+                        None => (translate(usage, modifiers, self.toggles, self.layout.unwrap_or_else(us)), modifiers),
+                    };
+                    if let Some(key) = key {
                         out(Event::Key { key, modifiers, toggles: self.toggles, repeat: false });
                         // The last key pressed repeats, if it may.
                         self.repeat =
@@ -526,6 +561,25 @@ mod tests {
     }
 
     #[test]
+    fn media_mode_f_row() {
+        assert_eq!(media_f_key(0xE2), Some(Key::sc(scan::F1)));
+        assert_eq!(media_f_key(0xEA), Some(Key::sc(scan::F1 + 1)));
+        assert_eq!(media_f_key(0x6F), Some(Key::sc(scan::F1 + 7)));
+        assert_eq!(media_f_key(0x00), None);
+        // F9–F12, as the keyboard sends them: F-keys without modifiers.
+        let mut s = KeyboardState::default();
+        for (modifiers, usage, f) in [(0x28, 0x70, scan::F1 + 8), (0x08, 0x2B, scan::F10), (0x18, 0x70, scan::F11), (0x08, 0x70, scan::F12)] {
+            let events = run(&mut s, modifiers, &[usage], 0);
+            assert!(matches!(events[..], [Event::Key { key, modifiers: 0, .. }] if key == Key::sc(f)), "{events:?}");
+            run(&mut s, 0, &[], 10);
+        }
+        // F21 with other modifiers stays F21; Tab without the Windows key stays Tab.
+        assert!(matches!(run(&mut s, 0x01, &[0x70], 20)[..], [Event::Key { key, modifiers: 0x01, .. }] if key == Key::sc(0x70)));
+        run(&mut s, 0, &[], 30);
+        assert_eq!(keys(&run(&mut s, 0, &[0x2B], 40)), "\t");
+    }
+
+    #[test]
     fn special_keys() {
         let off = Toggles::default();
         assert_eq!(translate(0x28, 0, off, us()), Some(Key { scan: 0, unicode: 0x0D }));
@@ -533,6 +587,7 @@ mod tests {
         assert_eq!(translate(0x29, 0, off, us()), Some(Key::sc(scan::ESC)));
         assert_eq!(translate(0x3A, 0, off, us()), Some(Key::sc(scan::F1)));
         assert_eq!(translate(0x43, 0, off, us()), Some(Key::sc(scan::F10)));
+        assert_eq!(translate(0x44, 0, off, us()), Some(Key::sc(scan::F11)));
         assert_eq!(translate(0x45, 0, off, us()), Some(Key::sc(scan::F12)));
         assert_eq!(translate(0x52, 0, off, us()), Some(Key::sc(scan::UP)));
         assert_eq!(translate(0x4C, 0, off, us()), Some(Key::sc(scan::DELETE)));

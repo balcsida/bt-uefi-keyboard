@@ -50,12 +50,14 @@
 #  13. a session: the keyboard is woken by typing, connects, is encrypted
 #      with the test bond and discovered while more is typed; the shell runs
 #      what was typed, in order. The keyboard's parameter request is
-#      accepted, a media key ignored; it goes to sleep, and the next keys
+#      accepted, Volume Down types F2 (the F-row in media mode); it goes to sleep, and the next keys
 #      bring it back.
-#  14. at boot (Driver####), two boots: the layout is discovered and
+#  14. at boot (Driver####), three boots: the layout is discovered and
 #      remembered; at the second boot F2 from the keyboard opens OVMF's
 #      boot menu, with the stored bond, the remembered layout and a
-#      controller that reports encryption with version 1 of the event.
+#      controller that reports encryption with version 1 of the event; at
+#      the third F11 does, as the keyboard sends it with its Fn lock in media
+#      mode (AMI's boot-menu key; a Key#### option for it).
 #  15. keys only from the bonded keyboard on an encrypted link (stage 1),
 #      three boots: reports sent before the encryption and pairing packets
 #      from the keyboard are dropped; a keyboard without the key, or with
@@ -812,7 +814,7 @@ check "encrypted with the bonded key twice, the host stack agreeing" \
 check "the layout discovered and remembered" "grep -q 'keyboard layout remembered for the next boots' $s/driver.log"
 check "the keyboard's parameter requests accepted, in a way it takes for an answer" \
   "grep -q 'asked for new connection parameters (interval 25 ms-45 ms, latency 4, timeout 2000 ms): accepted' $s/driver.log && grep -q 'asked for new connection parameters (interval 15 ms-15 ms, latency 20, timeout 2000 ms): accepted' $s/driver.log && grep -q 'connection parameters now: interval 15.00 ms, latency 20' $s/driver.log"
-check "a media key ignored" "grep -q 'report on handle 0x0016 ignored (not the keyboard report): ea 00' $s/driver.log"
+check "Volume Down typed F2 (the F-row in media mode)" "grep -q 'key F2 delivered' $s/driver.log && ! grep -q 'report on handle 0x0016 ignored (not the keyboard report): ea 00' $s/driver.log"
 check "the keyboard's idle disconnect seen" "grep -qE 'keyboard disconnected \(reason 0x13\) after 34 key reports, [0-9]+ s after it connected, [0-9]+ s after its last key report' $s/driver.log"
 check "no report dropped, no command refused, no panic" "! grep -qE 'dropped|refused to send|PANIC' $s/driver.log"
 key_counts emu-session
@@ -823,7 +825,7 @@ fi
 
 if want 14; then
 echo
-echo "##### 14. emulated keyboard at boot (Driver####): F2 opens the boot menu; stored bond, remembered layout"
+echo "##### 14. emulated keyboard at boot (Driver####): F2, then F11 opens the boot menu; stored bond, remembered layout"
 new_esp emu-hotkey
 h="$work/emu-hotkey"
 cp "$FW_BIN" "$h/esp/"
@@ -868,6 +870,39 @@ check "Encryption Change v1 understood" "grep -q 'keyboard link encrypted with t
 check "F2 ran the boot manager's hotkey" "grep -q 'key F2 delivered (1 key notify functions ran)' $h/driver.log"
 emu_verdict emu-hotkey
 echo "--- driver log of the second boot"
+driver_log emu-hotkey
+# Third boot: F11, the boot-menu key of AMI boards, as the keyboard sends it
+# with its Fn lock in media mode (Win+RCtrl+F21). OVMF has no F11 hotkey,
+# so it gets one: a copy of its own F2 option (Key0000, the boot menu) with
+# F11's scan code.
+"$(fw_tool virt-fw-vars)" --input "$h/OVMF_VARS.4m.fd" --output-json "$h/vars.json" >/dev/null 2>&1
+python3 -I - "$h/vars.json" "$h/f11.json" <<'EOF'
+import json, sys
+f2 = next(v for v in json.load(open(sys.argv[1]))["variables"] if v["name"] == "Key0000")
+# EFI_KEY_OPTION: KeyData, BootOptionCrc, BootOption, then the key's scan code.
+assert f2["data"][20:24] == "0c00", f2
+f11 = dict(f2, name="Key0002", data=f2["data"][:20] + "1500" + f2["data"][24:])
+json.dump({"version": 2, "variables": [f11]}, open(sys.argv[2], "w"))
+EOF
+"$(fw_tool virt-fw-vars)" --inplace "$h/OVMF_VARS.4m.fd" --set-json "$h/f11.json" >/dev/null 2>&1
+cat > "$h/emu.script" <<'EOF'
+# Third boot: media-mode F11 in the boot countdown; then the second entry of the boot menu.
+wait initiating 30000
+report 18 70
+report 00
+wait encrypted 10000
+wait sent 5000
+sleep 3000
+type {down}{enter}
+wait sent 5000
+EOF
+KEEP_VARS=1 EXTRA_QEMU="-boot menu=on,splash-time=8000" EMU_SCRIPT="$h/emu.script" run_qemu emu-hotkey
+clean_log "$h/serial.log" > "$h/serial.txt"
+check "boot menu: opened by the keyboard's media-mode F11" "grep -q 'Please select boot device' $h/serial.txt"
+check "the menu's second entry started the shell" "grep -q '^=== shell reached' $h/serial.txt"
+check "F11 ran the boot manager's hotkey" "grep -q 'key F11 delivered (1 key notify functions ran)' $h/driver.log"
+emu_verdict emu-hotkey
+echo "--- driver log of the third boot"
 driver_log emu-hotkey
 fi
 
