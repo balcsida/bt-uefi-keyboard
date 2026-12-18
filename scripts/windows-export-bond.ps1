@@ -23,10 +23,18 @@ never shown, and never written anywhere in plaintext.
 Then, in Linux: scripts/windows-import-bond.sh gives the bond to BlueZ and
 builds and installs a driver that trusts it.
 
+-Variable also puts the same hand-off into the UEFI variable BtKbHandOff,
+non-volatile, where the driver's own goes. At the next Linux boot
+bt-kb-handoff.service (scripts/systemd/) imports it into BlueZ before
+bluetoothd starts, so the keyboard types in Linux from the first boot, and
+windows-import-bond.sh can be run with it. That script deletes the
+variable: until then, a driver that paired in firmware can't hand its own
+bond over (a volatile variable can't replace a non-volatile one).
+
     .\scripts\windows-export-bond.ps1 -List      (elevated) the LE bonds Windows has, the
                                                  installed driver's hand-off key, the
                                                  driver's last boot record; no key shown
-    .\scripts\windows-export-bond.ps1 [-Address C0:00:00:00:00:01] [-HandOffKey HEX] [-DryRun]
+    .\scripts\windows-export-bond.ps1 [-Address C0:00:00:00:00:01] [-HandOffKey HEX] [-Variable] [-DryRun]
                                                  (elevated) the export. -Address: which
                                                  device, if Windows has more than one LE bond
     .\scripts\windows-export-bond.ps1 -SelfTest  the format against the driver's known
@@ -40,6 +48,7 @@ param(
     [string]$Address,
     [string]$HandOffKey,
     [switch]$List,
+    [switch]$Variable,
     [switch]$DryRun,
     [switch]$SelfTest,
     # Also write what is printed to this file (an elevated window closes when done).
@@ -212,10 +221,16 @@ namespace BtKbWin
         /// A UEFI variable (needs SeSystemEnvironmentPrivilege), or null.
         public static byte[] Read(string name, string guid)
         {
+            uint attributes;
+            return Read(name, guid, out attributes);
+        }
+
+        public static byte[] Read(string name, string guid, out uint attributes)
+        {
+            attributes = 0;
             for (int size = 4096; size <= (1 << 22); size *= 4)
             {
                 var buffer = new byte[size];
-                uint attributes;
                 uint n = GetFirmwareEnvironmentVariableExW(name, guid, buffer, (uint)size, out attributes);
                 if (n > 0)
                 {
@@ -228,6 +243,20 @@ namespace BtKbWin
             }
             return null;
         }
+
+        /// Writes a UEFI variable; no data deletes it.
+        public static void Write(string name, string guid, byte[] data, uint attributes)
+        {
+            if (!SetFirmwareEnvironmentVariableExW(name, guid, data, data == null ? 0u : (uint)data.Length, attributes))
+            {
+                int e = Marshal.GetLastWin32Error();
+                if (data == null && e == 203) return;
+                throw new Win32Exception(e, "writing the UEFI variable " + name);
+            }
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool SetFirmwareEnvironmentVariableExW(string name, string guid, byte[] value, uint size, uint attributes);
     }
 
     /// The bond record and its hand-off, as rust/uefi-bt/src/bond.rs and
@@ -640,6 +669,28 @@ function Get-HandOffKey($Esp) {
     }
 }
 
+# The hand-off in BtKbHandOff as well, non-volatile, for
+# bt-kb-handoff.service at the next Linux boot.
+function Write-HandOffVariable([byte[]]$Blob) {
+    [BtKbWin.Privileges]::Enable('SeSystemEnvironmentPrivilege')
+    $attributes = [uint32]0
+    $old = [BtKbWin.Firmware]::Read('BtKbHandOff', $Vendor, [ref]$attributes)
+    if ($null -ne $old) {
+        # The driver's own, from this boot, is volatile, and a variable
+        # can't change its attributes: it goes first.
+        [BtKbWin.Firmware]::Write('BtKbHandOff', $Vendor, $null, 0)
+        Say "Deleted the BtKbHandOff that was there (attributes 0x$('{0:X}' -f $attributes))"
+    }
+    # NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS
+    [BtKbWin.Firmware]::Write('BtKbHandOff', $Vendor, $Blob, 7)
+    $back = [BtKbWin.Firmware]::Read('BtKbHandOff', $Vendor, [ref]$attributes)
+    if ($null -eq $back -or [BtKbWin.HandOff]::ToHex($back) -ne [BtKbWin.HandOff]::ToHex($Blob) -or $attributes -ne 7) {
+        throw 'BtKbHandOff reads back different from what was written'
+    }
+    Say "Wrote the UEFI variable BtKbHandOff ($($Blob.Length) bytes, non-volatile)."
+    Say 'At the next Linux boot bt-kb-handoff.service imports it into BlueZ, if it is installed and enabled.'
+}
+
 function Format-Key([byte[]]$Key) {
     $hex = [BtKbWin.HandOff]::ToHex($Key)
     # As scripts/build-rust.sh prints it.
@@ -689,6 +740,10 @@ function Invoke-Main {
                 $text = if ($null -eq $v) { '(none)' } else { ([Text.Encoding]::UTF8.GetString($v) -replace "`0", '').Trim() }
                 Say "$name`: $text"
             }
+            $attributes = [uint32]0
+            $h = [BtKbWin.Firmware]::Read('BtKbHandOff', $Vendor, [ref]$attributes)
+            $what = if ($null -eq $h) { '(none)' } else { "$($h.Length) bytes, $(if ($attributes -band 1) { 'non-volatile (from -Variable)' } else { 'volatile (the driver''s)' })" }
+            Say "BtKbHandOff: $what"
         } catch {
             Say "UEFI variables: $($_.Exception.Message)"
         }
@@ -735,17 +790,23 @@ function Invoke-Main {
         $target = $esp.Root + $Staged
         if ($DryRun) {
             Say "Would write \$Staged ($($blob.Length) bytes)"
+            if ($Variable) { Say 'Would write it to the UEFI variable BtKbHandOff too (non-volatile)' }
             return
         }
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
         [IO.File]::WriteAllBytes($target, $blob)
         Say "Wrote \$Staged ($($blob.Length) bytes) on the ESP."
+        if ($Variable) { Write-HandOffVariable $blob }
     } finally {
         Close-Esp $esp
         if ($r) { Wipe $r.Record }
     }
     Say ''
-    Say 'Next, in Linux (with another keyboard or over SSH: this one types there only afterwards):'
+    if ($Variable) {
+        Say 'Next, in Linux, once the keyboard types there:'
+    } else {
+        Say 'Next, in Linux (with another keyboard or over SSH: this one types there only afterwards):'
+    }
     Say '  scripts/windows-import-bond.sh'
     Say 'It gives the bond to BlueZ, then builds and installs a driver that trusts it.'
 }

@@ -16,7 +16,9 @@
 #      export-bond.sh would have. Keyboard bonds there from before died
 #      with the pairing in Windows: they become *.bond.replaced, so the
 #      build stops pinning them;
-#   4. overwrites and deletes the file on the ESP;
+#   4. overwrites and deletes the file on the ESP, and deletes the
+#      non-volatile BtKbHandOff variable that windows-export-bond.ps1
+#      -Variable leaves (bt-kb-handoff.service imported it at boot);
 #   5. builds the driver again with the features of the last build
 #      (scripts/build-rust.sh), which pins the new bond, and installs it
 #      (scripts/board-install.sh): at the next boot the driver imports the
@@ -28,7 +30,8 @@
 # HANDOFF_KEY: the private hand-off key (default /etc/bt-kb/handoff.key).
 # DB_KEY, DB_CERT: passed on to board-install.sh (a db key kept off this
 # machine; see there). BT_KB_FEATURES: overrides the last build's features.
-# ESP_DIR, BLUEZ_DIR and SUDO= (run nothing through sudo): for tests only.
+# ESP_DIR, BLUEZ_DIR, EFIVARS and SUDO= (run nothing through sudo): for
+# tests only.
 #
 # Only the keyboard: a mouse paired in Windows isn't handled.
 set -euo pipefail
@@ -120,6 +123,20 @@ echo "Wrote $out"
 # 4. Nothing of it stays on the ESP.
 as_root shred -u -n 1 -z "$staged"
 echo "Overwrote and deleted $staged"
+# The copy windows-export-bond.ps1 -Variable put in BtKbHandOff. The
+# driver's own hand-off is volatile (no NON_VOLATILE bit in the attributes
+# efivarfs shows first): that one stays. A non-volatile one would keep the
+# driver from handing over a bond it pairs.
+efivar="${EFIVARS:-/sys/firmware/efi/efivars}/BtKbHandOff-5223227b-ac96-454e-9bca-f15199748a3c"
+if as_root test -e "$efivar"; then
+  attributes="$(as_root od -An -tu1 -N1 "$efivar" | tr -d ' ')"
+  if [ $((attributes & 1)) -eq 1 ]; then
+    # efivarfs makes variables it doesn't know immutable.
+    as_root chattr -i "$efivar" 2>/dev/null || true
+    as_root rm -f -- "$efivar"
+    echo "Deleted the BtKbHandOff variable windows-export-bond.ps1 -Variable left"
+  fi
+fi
 
 if [ -n "$like" ]; then
   echo "BlueZ still has the keyboard's old address, $like: bluetoothctl remove $like"
