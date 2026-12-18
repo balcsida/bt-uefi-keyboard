@@ -21,7 +21,7 @@ tooling (UEFI shell, OVMF builds).
 | Keyboard layouts | **Offline (Nov 22):** 25 layouts, generated from xkeyboard-config; US stays the default. `board-install.sh --layout hu` selects one. See [Keyboard layouts](#keyboard-layouts). Not yet on the board. |
 | Mouse | **Offline (Nov 22):** a Bluetooth mouse next to the keyboard, as the firmware's pointer (Simple Pointer). Its bond comes from Linux like the keyboard's, or the driver pairs it at boot: Just Works, after the user confirms the mouse with Enter on the keyboard. A mouse paired in firmware is handed to Linux like the keyboard. See [Mouse](#mouse). Not yet on the board, and never tried with a real mouse. |
 | Pairing in firmware (optional, off by default) | **Works on the real board (Nov 21):** at a boot with no bond the firmware's screen showed the passkey, the keyboard paired and typed, and Linux took the bond over through `bt-kb-handoff.service`. Before that, eight runs on the real keyboard through QEMU. A driver built with the `pairing` feature finds a keyboard in pairing mode at boot, shows a passkey, pairs, and hands the bond to the OS. See [Pairing in firmware](#pairing-in-firmware-optional). |
-| Keyboard paired in Windows | **Exported on the board (Dec 18):** `scripts/windows-export-bond.ps1` read the keyboard's key from Windows' registry and put it on the ESP, encrypted to the installed driver's hand-off key. `scripts/windows-import-bond.sh` gives it to BlueZ and to a new driver build; so far it has run against a stand-in ESP and BlueZ store only. See [A keyboard paired in Windows](#a-keyboard-paired-in-windows). |
+| Keyboard paired in Windows | **Exported on the board (Dec 18):** `scripts/windows-export-bond.ps1` read the keyboard's key from Windows' registry and put it on the ESP, encrypted to the installed driver's hand-off key, and into `BtKbHandOff` for `bt-kb-handoff.service` at the first Linux boot. `scripts/windows-import-bond.sh` gives it to BlueZ and to a new driver build; so far it has run against a stand-in ESP and BlueZ store only. See [A keyboard paired in Windows](#a-keyboard-paired-in-windows). |
 
 ## Layout
 
@@ -98,7 +98,8 @@ sudo scripts/board-install.sh --pair   # REAL BOARD: ask the installed driver fo
 sudo scripts/board-install.sh --layout hu   # REAL BOARD: the keyboard layout from the next boot (us: back to US)
 sudo scripts/board-install.sh --pair-mouse  # REAL BOARD: pair a mouse at the next boot, confirmed with Enter on the keyboard
 pwsh -File scripts\windows-export-bond.ps1  # WINDOWS (elevated): the keyboard's bond, paired in Windows, to the ESP,
-                                   #   encrypted to the driver's hand-off key; -List: what Windows has (no key shown)
+                                   #   encrypted to the driver's hand-off key; -List: what Windows has (no key shown);
+                                   #   -Variable: into BtKbHandOff too, which Linux imports at its next boot
 scripts/windows-import-bond.sh     # REAL BOARD, then in Linux: that bond to BlueZ and qemu/keys/, build, board-install.sh
 btlog -pointer 10                  # in the UEFI shell: what the console's pointer (a mouse) reports for 10 s
 python3 -I scripts/xkb-layouts.py  # regenerate rust/uefi-bt/src/layouts.rs from this machine's xkeyboard-config (--check)
@@ -229,7 +230,8 @@ The keyboard keeps one key per host, and Windows, Linux and the firmware are one
 # Windows, in an elevated PowerShell 7:
 pwsh -File scripts\windows-export-bond.ps1 -List   # the LE bonds Windows has, the driver's hand-off key; no key shown
 pwsh -File scripts\windows-export-bond.ps1         # the keyboard's bond to \EFI\btkb\windows.handoff
-# Then in Linux, as yourself, with another keyboard or over SSH:
+pwsh -File scripts\windows-export-bond.ps1 -Variable   # ... and to BtKbHandOff, for the first Linux boot
+# Then in Linux, as yourself (with -Variable, on the Bluetooth keyboard; without, on another or over SSH):
 scripts/windows-import-bond.sh                     # BlueZ, qemu/keys/, build-rust.sh, board-install.sh
 ```
 
@@ -238,20 +240,23 @@ scripts/windows-import-bond.sh                     # BlueZ, qemu/keys/, build-ru
 - **Getting it to Linux:** the record is encrypted to the hand-off key of [Pairing in firmware](#pairing-in-firmware-optional), in the format of `BtKbHandOff`, and written to the ESP as `\EFI\btkb\windows.handoff`. Nothing in plaintext reaches the ESP, and only `/etc/bt-kb/handoff.key` opens the file.
   - **The public key** comes from the installed driver: the one P-256 point in `bt-kb-dxe.efi` other than the generator. 65 random bytes form a point with odds of about 2^-256. For a driver built without a hand-off key, `-HandOffKey` gives it: `python3 -I scripts/bond-handoff.py pubkey /etc/bt-kb/handoff.key`.
   - **The digest:** the script prints the bond's digest, and `windows-import-bond.sh` prints it too: the two must match.
+- **The first Linux boot (`-Variable`):** the same hand-off also goes into `BtKbHandOff`, non-volatile, where a driver that paired in firmware puts its own. `bt-kb-handoff.service`, if it is installed, imports it into BlueZ before `bluetoothd` starts, so the keyboard types in Linux from that boot, and `windows-import-bond.sh` can be run with it.
+  - **What BlueZ gets:** a device new to it ("Bluetooth keyboard", not trusted), without the settings of the old entry, as after a pairing in firmware.
+  - **The price:** while the variable is there, a driver that pairs in firmware can't hand its own bond over: a volatile variable can't replace a non-volatile one. `windows-import-bond.sh` deletes it.
 - **In Linux,** `windows-import-bond.sh`:
   - opens the file with `bond-handoff.py`;
   - gives the bond to BlueZ, with the name and settings BlueZ had for the keyboard's old address (this keyboard takes a new address at every pairing), and restarts `bluetooth.service`;
   - writes `qemu/keys/<address>.bond`, and renames the keyboard's bonds from before to `*.bond.replaced`;
-  - overwrites and deletes the file on the ESP;
+  - overwrites and deletes the file on the ESP, and deletes a non-volatile `BtKbHandOff` (the driver's own is volatile, and stays);
   - builds the driver with the last build's features, so the build pins the new bond, and runs `board-install.sh`. At the next boot the driver imports the bond like any other (stage 3), replacing one paired in firmware. `--no-install` stops before the build.
-- **Until then** the keyboard types only in Windows: the driver and BlueZ still have the bond the pairing in Windows ended.
+- **Until then** the keyboard types only in Windows (and with `-Variable`, in Linux): the driver, and without `-Variable` BlueZ too, still have the bond the pairing in Windows ended.
 - **Afterwards, don't pair the keyboard in Linux or in firmware** (`board-install.sh --pair`): that ends Windows' bond. A new pairing in Windows means running both scripts again.
 - **Only the keyboard:** a mouse paired in Windows isn't carried over.
 - **Tested (Dec 18):**
   - **The self-test** (`-SelfTest`): ECDH against the Bluetooth sample data, the driver's known answers for the hand-off and for a bond's digest.
   - **Against openssl:** the encryption, opened with openssl the way `bond-handoff.py` opens it.
-  - **On the board's Windows:** the export.
-  - **The Linux side:** only against a stand-in ESP and BlueZ store.
+  - **On the board's Windows:** the export, and `BtKbHandOff` written and read back.
+  - **The Linux side:** only against a stand-in ESP, BlueZ store and efivarfs: the import at boot from the variable, then `windows-import-bond.sh` deleting it (and leaving a volatile one).
   - **Not yet:** the keyboard typing in Linux and in firmware with Windows' key.
 
 ## Known risks
